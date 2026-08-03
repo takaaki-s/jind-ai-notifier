@@ -20,6 +20,9 @@ mechanism — one manifest, one shell script, no build step.
   consumes nothing.
 - Each event also fires a **desktop notification**; clicking it focuses that
   session directly.
+- Each event also plays a **notification sound** — on by default using your
+  system's standard sound, switchable off or pointed at your own file (see
+  [Notification sound](#notification-sound)).
 
 ## Requirements
 
@@ -42,6 +45,11 @@ Optional:
   to a numbered prompt.
 - **macOS**: `terminal-notifier` — enables click-to-focus (best-effort).
   Without it you still get a plain notification.
+- **An audio player** for the notification sound — the first of `afplay`,
+  `paplay`, `pw-play`, `ffplay`, `play` (sox), `aplay` (WAV only) found on
+  `PATH` is used. Without any of them the plugin logs a line and stays silent.
+  On a headless host with no audio device at all, `sound_command` reaches the
+  machine that does have one — see [Notification sound](#notification-sound).
 
 ## Install
 
@@ -118,6 +126,107 @@ the popup.
 
 ## Customization
 
+### Notification sound
+
+Both notification kinds play a sound. Settings live in the plugin's own config
+file — plugin processes run with an allowlisted environment that passes nothing
+of your shell, so an environment variable would never reach it:
+
+```
+~/.config/jind-ai-notifier/config
+```
+
+```ini
+# on | off — default: on. The master switch for everything below.
+sound = on
+
+# Sound to play. Default: the first readable entry of
+#   /usr/share/sounds/freedesktop/stereo/{complete,message,bell}.oga
+#   /System/Library/Sounds/Glass.aiff
+# A leading ~/ is expanded.
+sound_file = ~/sounds/ding.oga
+
+# Escape hatch: run this instead of the built-in player (see below).
+# sound_command = ...
+```
+
+The file is optional — without it you get the standard system sound. `key =
+value` lines, `#` starts a whole-line comment (so a `#` inside a path or a
+command is safe), and values may be quoted to keep surrounding spaces. An
+unknown key or a bad value is reported on the plugin log and skipped; it never
+breaks a dispatch.
+
+Nothing to play (no `sound_file`, no system sound found) or nothing to play it
+with (no audio player on `PATH`) is not an error either — the run logs one line
+and continues to the desktop notification.
+
+To find out why you hear nothing:
+
+```bash
+tail ~/.local/state/jind-ai/plugin-logs/jind-ai-notifier.log
+```
+
+#### Custom command (`sound_command`)
+
+Playing a file locally only works when the machine running `jin` is the machine
+you are sitting at. Over ssh it usually is not: the speakers are at the other
+end of the connection, and how you reach them is yours to decide — an ncat
+listener, an ssh callback, a webhook, the terminal bell. So instead of guessing,
+`sound_command` hands the notification to a shell snippet of your own. When it
+is set, the built-in file/player path is skipped entirely.
+
+The snippet runs through `bash -c` with the notification in its environment, on
+top of the `JIN_*` variables every plugin run carries (`JIN_SESSION_ID`,
+`JIN_TMUX_PANE_ID`, `JIN_BIN`, ...):
+
+| Variable | Value |
+|----------|-------|
+| `NOTIFIER_KIND` | `task-complete` or `permission` |
+| `NOTIFIER_NAME` | session description |
+| `NOTIFIER_SUMMARY` | last assistant message fragment (empty for `permission`) |
+| `NOTIFIER_SOUND_FILE` | resolved `sound_file` / default sound, empty when none |
+
+**Terminal bell** — write BEL into the session's pane, and the terminal at your
+end of the ssh connection rings it. No audio stack needed on the jin host:
+
+```ini
+sound_command = printf '\a' > "$(tmux -L jin display -p -t "$JIN_TMUX_PANE_ID" '#{pane_tty}')"
+```
+
+(Requires `visual-bell off` in tmux and an audible bell in your terminal
+emulator — many disable it by default.)
+
+**A listener on the machine with the speakers** — start one there:
+
+```bash
+ncat -lk 7777 --sh-exec 'paplay ~/sounds/ding.oga'   # afplay on macOS
+```
+
+and poke it from the jin host:
+
+```ini
+sound_command = printf '%s\n' "$NOTIFIER_KIND" | ncat -w1 --send-only 192.168.1.10 7777
+```
+
+If the listening machine is not reachable inbound (laptop, NAT), forward the
+port when you connect — `ssh -R 7777:localhost:7777 jin-host` — and send to
+`localhost 7777` instead.
+
+**ssh callback** — no listener, but needs a key that can log back in:
+
+```ini
+sound_command = ssh -o BatchMode=yes desktop 'paplay ~/sounds/ding.oga'
+```
+
+Notes:
+
+- `sound = off` silences the custom command too — it is the master switch.
+- The command is detached: it never delays the desktop notification, and a
+  snippet that hangs is torn down with the run at the manifest timeout (90s).
+- Its stdout is discarded, its stderr lands in the plugin log — that is where to
+  look when a snippet misbehaves.
+- It runs with your privileges, from a file only you should be able to write.
+
 ### Popup size
 
 The plugin ships with `popup: { width: 70, height: 60 }` declared in
@@ -178,6 +287,14 @@ copying into your own plugin:
   missing `notify-send` (`desktop_notify`), a dead session — each logs to
   stderr and returns 0. No notification is worth blocking a session's status
   pipeline.
+- **Carry user settings in your own config file.** A run inherits an
+  allowlisted environment (`PATH`/`HOME`/`USER`/`SHELL`/`LANG`/`TERM`/`LC_*`)
+  and nothing of the user's shell, so an env var is not a settings channel:
+  read `~/.config/<plugin>/config` yourself (`load_config`) and fail open on
+  every parse error — a typo in a config file must not take a session's status
+  pipeline down with it. The same allowlist is why `play_sound` rebuilds
+  `XDG_RUNTIME_DIR`: without it a PulseAudio/PipeWire client cannot find its
+  socket, and the plugin would be silently mute.
 - **State lives outside the plugin directory.** `~/.local/state/...`, not the
   plugin dir: `jin plugin update` replaces the directory wholesale, and the
   plugin's allowlisted environment strips `XDG_STATE_HOME` anyway (see the

@@ -5,8 +5,8 @@ schema_version: 2
 # so it must match on all three axes — pick a globally unique, hyphenated name.
 name: jind-ai-notifier
 
-version: 0.4.0
-description: Desktop notifications and pending-work popup for jin sessions
+version: 0.5.0
+description: Desktop notifications with sound and pending-work popup for jin sessions
 license: MIT
 homepage: https://github.com/takaaki-s/jind-ai-notifier
 
