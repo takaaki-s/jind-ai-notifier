@@ -182,11 +182,16 @@ tail ~/.local/state/jind-ai/plugin-logs/jind-ai-notifier.log
 します。jin ホスト側に音声スタックは一切不要です:
 
 ```ini
-sound_command = printf '\a' > "$(tmux -L jin display -p -t "$JIN_TMUX_PANE_ID" '#{pane_tty}')"
+sound_command = t=$(tmux -L jin display -p -t "$JIN_TMUX_PANE_ID" '#{pane_tty}') && [ -n "$t" ] && printf '\a' > "$t"
 ```
 
 （tmux 側が `visual-bell off` であること、端末エミュレータ側で audible bell が有効で
 あることが条件です — 既定で無効な端末が多いので注意。）
+
+`-n "$t"` のガードは飾りではありません。ペインが既に無い場合 — 完了直後に kill された
+セッションなど — `tmux display -p` は何も出力せず exit 0 を返すため、ガード無しの形だ
+と空のファイル名へリダイレクトし、プラグインログに
+`bash: line 1: : No such file or directory` が残ります。
 
 **スピーカーのあるマシンでリスナーを待ち受ける** — 手元側で起動しておき:
 

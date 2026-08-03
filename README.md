@@ -190,11 +190,16 @@ top of the `JIN_*` variables every plugin run carries (`JIN_SESSION_ID`,
 end of the ssh connection rings it. No audio stack needed on the jin host:
 
 ```ini
-sound_command = printf '\a' > "$(tmux -L jin display -p -t "$JIN_TMUX_PANE_ID" '#{pane_tty}')"
+sound_command = t=$(tmux -L jin display -p -t "$JIN_TMUX_PANE_ID" '#{pane_tty}') && [ -n "$t" ] && printf '\a' > "$t"
 ```
 
 (Requires `visual-bell off` in tmux and an audible bell in your terminal
 emulator — many disable it by default.)
+
+The `-n "$t"` guard is not decoration: when the pane is already gone — a session
+killed right after it finished — `tmux display -p` prints nothing and still
+exits 0, and the unguarded form would redirect into an empty filename and leave
+`bash: line 1: : No such file or directory` in the plugin log.
 
 **A listener on the machine with the speakers** — start one there:
 
