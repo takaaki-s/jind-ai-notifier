@@ -27,6 +27,10 @@
 #   - Split event listeners from user-facing actions in the manifest
 #     (`listener: true`) and dispatch on argv. One script can still handle
 #     both roles cheaply — main() is a flat case over the verb.
+#   - Carry user settings in your own config file. A plugin run inherits an
+#     allowlisted environment (PATH/HOME/USER/SHELL/LANG/TERM/LC_*) and nothing
+#     of the user's shell, so an env var is not a usable settings channel — read
+#     ~/.config/<plugin>/config yourself and fail open on every parse error.
 
 set -u
 
@@ -40,6 +44,11 @@ JIN="${JIN_BIN:-jin}"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/jind-ai-notifier"
 STOCK="$STATE_DIR/stock.tsv"
 LOCK_WAIT=5
+
+# Same story for the user's settings: XDG_CONFIG_HOME is stripped too, so a
+# plugin run always resolves this to ~/.config/jind-ai-notifier/config. The file
+# is optional — every key has a default (see load_config).
+CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/jind-ai-notifier/config"
 
 ESC=$'\033'
 
@@ -113,6 +122,14 @@ stock_snapshot() {
 # ---------------------------------------------------------------------------
 # helpers
 
+# trim <text> — strip leading and trailing whitespace (spaces and tabs alike).
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
 # sanitize <text> — make an arbitrary string safe as a single TSV field:
 # strip ANSI sequences, collapse tabs/newlines into single spaces, drop the
 # remaining control characters, trim, and truncate to 120 characters
@@ -144,6 +161,194 @@ kind_label() {
     permission)    printf 'waiting for permission' ;;
     *)             printf '%s' "$1" ;;
   esac
+}
+
+# ---------------------------------------------------------------------------
+# user config
+#
+# $CONFIG_FILE is an optional `key = value` file. Only whole-line `#` comments
+# are recognised — a trailing one would become part of the value, which is what
+# lets a path (or a command) contain a `#`:
+#
+#   # ~/.config/jind-ai-notifier/config
+#   sound         = on                 <- on | off (default: on), the master switch
+#   sound_file    = ~/sounds/ding.oga  <- default: the first SOUND_CANDIDATES hit
+#   sound_command = ncat -w1 host 7777 <- escape hatch, replaces the built-in player
+#
+# Parsing is fail-open like everything else: an unknown key or a bad value is
+# reported on stderr and skipped, never fatal. A typo must not take a session's
+# status pipeline down with it.
+
+CFG_SOUND=on
+CFG_SOUND_FILE=""
+CFG_SOUND_COMMAND=""
+CFG_LOADED=0
+
+load_config() {
+  [ "$CFG_LOADED" -eq 1 ] && return 0
+  CFG_LOADED=1
+  [ -f "$CONFIG_FILE" ] || return 0
+
+  local line key value
+  # `|| [ -n "$line" ]`: honour a final line with no trailing newline.
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=$(trim "$line")
+    case "$line" in
+      ''|'#'*) continue ;;
+      *=*) ;;
+      *) echo "notifier: ignoring malformed config line: $line" >&2; continue ;;
+    esac
+    key=$(trim "${line%%=*}")
+    value=$(trim "${line#*=}")
+    # Strip one layer of matching quotes so a value with trailing spaces can be
+    # written explicitly.
+    case "$value" in
+      \"*\") value="${value#\"}"; value="${value%\"}" ;;
+      \'*\') value="${value#\'}"; value="${value%\'}" ;;
+    esac
+
+    case "$key" in
+      sound)
+        case "$value" in
+          on|true|yes|1)  CFG_SOUND=on ;;
+          off|false|no|0) CFG_SOUND=off ;;
+          *) echo "notifier: ignoring invalid sound=$value (expected on/off)" >&2 ;;
+        esac
+        ;;
+      sound_file)
+        # No shell expansion happens on a value we read ourselves; a leading
+        # ~/ is common enough in a hand-written config to be worth honouring.
+        # SC2088 warns about tildes that will not expand — expanding it by hand
+        # is exactly the point here.
+        # shellcheck disable=SC2088
+        case "$value" in "~/"*) value="$HOME/${value#"~/"}" ;; esac
+        CFG_SOUND_FILE="$value"
+        ;;
+      sound_command)
+        # Kept verbatim — it is a shell snippet, not a path (see run_sound_command).
+        CFG_SOUND_COMMAND="$value"
+        ;;
+      *) echo "notifier: ignoring unknown config key: $key" >&2 ;;
+    esac
+  done <"$CONFIG_FILE"
+}
+
+# ---------------------------------------------------------------------------
+# notification sound (best-effort)
+
+# Played when the user set no sound_file, first readable one wins. The
+# freedesktop sound theme ships with every mainstream Linux desktop; the last
+# entry keeps the default working on macOS.
+SOUND_CANDIDATES=(
+  /usr/share/sounds/freedesktop/stereo/complete.oga
+  /usr/share/sounds/freedesktop/stereo/message.oga
+  /usr/share/sounds/freedesktop/stereo/bell.oga
+  /System/Library/Sounds/Glass.aiff
+)
+
+# resolve_player <file> — fill PLAYER_CMD with the argv that plays <file>, or
+# return 1 when this machine has no player we know. afplay exists on macOS only,
+# so it never shadows the Linux tier; there the PulseAudio / PipeWire clients
+# lead because they take any container the user may point us at, and aplay comes
+# last since it only speaks WAV.
+PLAYER_CMD=()
+resolve_player() {
+  local file="$1"
+  if command -v afplay >/dev/null 2>&1; then
+    PLAYER_CMD=(afplay "$file")
+  elif command -v paplay >/dev/null 2>&1; then
+    PLAYER_CMD=(paplay "$file")
+  elif command -v pw-play >/dev/null 2>&1; then
+    PLAYER_CMD=(pw-play "$file")
+  elif command -v ffplay >/dev/null 2>&1; then
+    PLAYER_CMD=(ffplay -nodisp -autoexit -loglevel quiet "$file")
+  elif command -v play >/dev/null 2>&1; then
+    PLAYER_CMD=(play -q "$file")
+  elif [ "${file##*.}" = "wav" ] && command -v aplay >/dev/null 2>&1; then
+    PLAYER_CMD=(aplay -q "$file")
+  else
+    return 1
+  fi
+}
+
+# resolve_sound_file — echo the sound to play: the configured sound_file, else
+# the first readable default candidate, else nothing. Silent by design; the
+# caller knows which of the two "nothing to play" cases it is looking at.
+resolve_sound_file() {
+  local candidate
+  if [ -n "$CFG_SOUND_FILE" ]; then
+    [ -r "$CFG_SOUND_FILE" ] && printf '%s' "$CFG_SOUND_FILE"
+    return 0
+  fi
+  for candidate in "${SOUND_CANDIDATES[@]}"; do
+    if [ -r "$candidate" ]; then printf '%s' "$candidate"; return 0; fi
+  done
+}
+
+# run_sound_command <kind> <name> <summary> <file> — hand the notification to
+# the user's own command instead of playing a file locally. Machines differ too
+# much to enumerate: the host that can make a sound may be at the other end of
+# an ssh connection, reachable only through whatever that user already has
+# (ncat, ssh, a webhook, a tmux bell). So we run their snippet through `bash -c`
+# and put everything it might need in the environment, on top of the JIN_* vars
+# the plugin run already carries (JIN_SESSION_ID, JIN_TMUX_PANE_ID, JIN_BIN...).
+#
+# Detached like the built-in player, and for the same reason. It lives in our
+# process group, so a snippet that hangs is torn down with the run at the
+# manifest timeout rather than lingering forever.
+run_sound_command() {
+  (
+    NOTIFIER_KIND="$1" \
+    NOTIFIER_NAME="$2" \
+    NOTIFIER_SUMMARY="$3" \
+    NOTIFIER_SOUND_FILE="$4" \
+      bash -c "$CFG_SOUND_COMMAND" >/dev/null &
+  )
+}
+
+# play_sound <kind> <name> <summary>
+play_sound() {
+  local kind="$1" name="$2" summary="$3"
+  load_config
+  [ "$CFG_SOUND" = "on" ] || return 0
+
+  local file
+  file=$(resolve_sound_file)
+
+  # The escape hatch wins over the built-in tiers: a user who wrote one knows
+  # better than our player detection what this machine can do. It runs even
+  # when no file was resolved — a command like an ssh callback may not need one.
+  if [ -n "$CFG_SOUND_COMMAND" ]; then
+    run_sound_command "$kind" "$name" "$summary" "$file"
+    return 0
+  fi
+
+  if [ -z "$file" ]; then
+    if [ -n "$CFG_SOUND_FILE" ]; then
+      echo "notifier: sound_file is not readable: $CFG_SOUND_FILE; playing nothing" >&2
+    else
+      echo "notifier: no system sound found; set sound_file or sound_command in $CONFIG_FILE" >&2
+    fi
+    return 0
+  fi
+
+  if ! resolve_player "$file"; then
+    echo "notifier: no audio player found (afplay/paplay/pw-play/ffplay/play/aplay); playing nothing" >&2
+    return 0
+  fi
+
+  # PulseAudio / PipeWire clients find their socket through XDG_RUNTIME_DIR,
+  # which the plugin environment's allowlist strips — rebuild the conventional
+  # path when it exists, or the player connects to nothing and we are mute.
+  local runtime="/run/user/${UID:-$(id -u)}"
+  if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "$runtime" ]; then
+    export XDG_RUNTIME_DIR="$runtime"
+  fi
+
+  # Detached and never waited on: a hung audio server must not delay the
+  # desktop notification behind it. The player is in our process group, so the
+  # dispatcher's teardown still reaps it.
+  ( "${PLAYER_CMD[@]}" >/dev/null 2>&1 & )
 }
 
 # ---------------------------------------------------------------------------
@@ -212,8 +417,11 @@ mode_listener() {
   line="$id"$'\t'"$kind"$'\t'"$ts"$'\t'"$name"$'\t'"$summary"
 
   # Stock first, notify second: if we are SIGTERM'd while waiting on the
-  # notification click, the list is already correct.
+  # notification click, the list is already correct. The sound sits between the
+  # two: it is independent of the notification daemon (it still plays where
+  # notify-send is missing) and must not wait on the blocking click.
   with_lock stock_upsert "$line"
+  play_sound "$kind" "$name" "$summary"
   desktop_notify "$id" "$kind" "$name" "$summary" "$line"
 }
 

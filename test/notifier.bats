@@ -8,12 +8,19 @@
 #     Each invocation passes the manifest action verb (`listen` for event
 #     dispatch, `--list` for the inner popup UI) as the first argument, exactly
 #     as jin 0.8+ hands off through `actions[].entrypoint`.
-#   * Pure helpers (stock_delete_exact) are exercised by sourcing the script in
-#     an isolated `bash -c` so `set -u` never leaks into the bats shell.
+#   * Pure helpers (stock_delete_exact, resolve_player) are exercised by
+#     sourcing the script in an isolated `bash -c` so `set -u` never leaks into
+#     the bats shell. Player selection is tested this way on purpose: a real
+#     paplay in /usr/bin would otherwise decide the outcome of the "no player"
+#     cases, making them pass or fail per machine.
 #
 # PATH is narrowed to the stub dir plus system bins so fzf and notify-send are
 # absent (forcing the numbered-menu path and the no-notifier fallback), while a
 # UTF-8 locale keeps sanitize's character-based truncation honest.
+#
+# Sound is on by default, and $HOME is the test tmpdir — so setup() writes a
+# `sound = off` config for every test. The suite must never reach the machine's
+# audio device; the sound tests opt back in and point PATH at stub players.
 
 bats_require_minimum_version 1.5.0
 
@@ -25,6 +32,13 @@ setup() {
   STOCK="$STATE_HOME/jind-ai-notifier/stock.tsv"
   STUB_LOG="$BATS_TEST_TMPDIR/stub.log"
   SAFE_PATH="$STUB_DIR:/usr/bin:/bin"
+  # $HOME is $BATS_TEST_TMPDIR for the script under test, so this is the config
+  # it reads. See the header note on why the suite starts muted.
+  CONFIG="$BATS_TEST_TMPDIR/.config/jind-ai-notifier/config"
+  PLAYER_DIR="$BATS_TEST_TMPDIR/players"
+  SOUND_LOG="$BATS_TEST_TMPDIR/sound.log"
+  CMD_LOG="$BATS_TEST_TMPDIR/cmd.log"
+  write_config 'sound = off'
 }
 
 # run_notifier [VAR=value ...] <script> [args...]
@@ -38,7 +52,49 @@ run_notifier() {
     JIN_BIN="$STUB" \
     XDG_STATE_HOME="$STATE_HOME" \
     STUB_LOG="$STUB_LOG" \
+    SOUND_LOG="$SOUND_LOG" \
+    CMD_LOG="$CMD_LOG" \
     "$@"
+}
+
+write_config() {
+  mkdir -p "$(dirname "$CONFIG")"
+  printf '%s\n' "$@" >"$CONFIG"
+}
+
+# stub_players [name...] — install fake audio players (all known ones by
+# default) that log their argv to $SOUND_LOG instead of opening the audio
+# device. Prepend $PLAYER_DIR to PATH so whichever tier resolve_player picks is
+# a stub.
+stub_players() {
+  local names=("$@") p
+  [ "${#names[@]}" -gt 0 ] || names=(afplay paplay pw-play ffplay play aplay)
+  mkdir -p "$PLAYER_DIR"
+  for p in "${names[@]}"; do
+    cat >"$PLAYER_DIR/$p" <<'EOF'
+#!/usr/bin/env bash
+printf '%s %s\n' "${0##*/}" "$*" >>"$SOUND_LOG"
+EOF
+    chmod +x "$PLAYER_DIR/$p"
+  done
+}
+
+# Players and custom commands are launched detached, so their logs land shortly
+# after the script exits — poll the way V-015 polls for its lock holder.
+wait_for_file() {
+  local _
+  for _ in $(seq 1 100); do
+    [ -s "$1" ] && return 0
+    sleep 0.05
+  done
+  return 1
+}
+
+# Absence needs a settle window for the same reason: a detached process would
+# have written by now.
+assert_no_file() {
+  sleep 0.5
+  [ ! -f "$1" ]
 }
 
 seed_stock() {
@@ -115,7 +171,77 @@ field() { awk -F'\t' -v n="$1" 'NR==1{print $n}' "$STOCK"; }
   printf '%s\n' "$output" | grep -q 'wait'
 }
 
+@test "V-019: a configured sound_file is played through a detected player" {
+  touch "$BATS_TEST_TMPDIR/ding.oga"
+  write_config 'sound = on' "sound_file = $BATS_TEST_TMPDIR/ding.oga"
+  stub_players
+  run_notifier PATH="$PLAYER_DIR:$SAFE_PATH" \
+    JIN_SESSION_ID=sess-19 \
+    JIN_NOTIFY_KIND=task-complete STUB_OUTPUT="done" \
+    "$SCRIPT" listen
+  [ "$status" -eq 0 ]
+  wait_for_file "$SOUND_LOG"
+  grep -qF "$BATS_TEST_TMPDIR/ding.oga" "$SOUND_LOG"
+  [ "$(wc -l <"$STOCK")" -eq 1 ]
+}
+
+@test "V-020: with no config file the default system sound is used when present" {
+  rm -f "$CONFIG"
+  stub_players
+  run_notifier PATH="$PLAYER_DIR:$SAFE_PATH" \
+    JIN_SESSION_ID=sess-20 JIN_NOTIFY_KIND=permission \
+    "$SCRIPT" listen
+  [ "$status" -eq 0 ]
+  [ "$(wc -l <"$STOCK")" -eq 1 ]
+  # Machines without the freedesktop sound theme take the fail-open path
+  # instead; both outcomes are correct, so assert whichever applies here.
+  if [ -r /usr/share/sounds/freedesktop/stereo/complete.oga ]; then
+    wait_for_file "$SOUND_LOG"
+    grep -q 'complete.oga' "$SOUND_LOG"
+  else
+    [[ "$stderr" == *"no system sound found"* ]]
+  fi
+}
+
+@test "V-027: sound_command runs with the notification in its environment" {
+  write_config 'sound = on' \
+    'sound_command = printf "%s|%s|%s\n" "$NOTIFIER_KIND" "$NOTIFIER_NAME" "$NOTIFIER_SUMMARY" >>"$CMD_LOG"'
+  run_notifier \
+    JIN_SESSION_ID=sess-27 STUB_DESC="My session" \
+    JIN_NOTIFY_KIND=task-complete STUB_OUTPUT="all done" \
+    "$SCRIPT" listen
+  [ "$status" -eq 0 ]
+  wait_for_file "$CMD_LOG"
+  grep -qF 'task-complete|My session|all done' "$CMD_LOG"
+  [ "$(wc -l <"$STOCK")" -eq 1 ]
+}
+
 # --- 準正常系 ------------------------------------------------------------
+
+@test "V-028: sound_command replaces the built-in player and receives the file" {
+  touch "$BATS_TEST_TMPDIR/ding.oga"
+  write_config 'sound = on' "sound_file = $BATS_TEST_TMPDIR/ding.oga" \
+    'sound_command = printf "%s\n" "$NOTIFIER_SOUND_FILE" >>"$CMD_LOG"'
+  stub_players
+  run_notifier PATH="$PLAYER_DIR:$SAFE_PATH" \
+    JIN_SESSION_ID=sess-28 JIN_NOTIFY_KIND=permission \
+    "$SCRIPT" listen
+  [ "$status" -eq 0 ]
+  wait_for_file "$CMD_LOG"
+  grep -qF "$BATS_TEST_TMPDIR/ding.oga" "$CMD_LOG"
+  assert_no_file "$SOUND_LOG"
+}
+
+@test "V-029: sound = off silences the custom command too" {
+  write_config 'sound = off' \
+    'sound_command = printf "ran\n" >>"$CMD_LOG"'
+  run_notifier \
+    JIN_SESSION_ID=sess-29 JIN_NOTIFY_KIND=permission \
+    "$SCRIPT" listen
+  [ "$status" -eq 0 ]
+  assert_no_file "$CMD_LOG"
+  [ "$(wc -l <"$STOCK")" -eq 1 ]
+}
 
 @test "V-009: number input focuses and consumes the chosen entry" {
   seed_stock \
@@ -177,6 +303,43 @@ field() { awk -F'\t' -v n="$1" 'NR==1{print $n}' "$STOCK"; }
   [[ "$stderr" == *"no desktop notification"* ]]
 }
 
+@test "V-021: sound = off plays nothing and still stocks the row" {
+  touch "$BATS_TEST_TMPDIR/ding.oga"
+  write_config 'sound = off' "sound_file = $BATS_TEST_TMPDIR/ding.oga"
+  stub_players
+  run_notifier PATH="$PLAYER_DIR:$SAFE_PATH" \
+    JIN_SESSION_ID=sess-21 JIN_NOTIFY_KIND=permission \
+    "$SCRIPT" listen
+  [ "$status" -eq 0 ]
+  assert_no_file "$SOUND_LOG"
+  [ "$(wc -l <"$STOCK")" -eq 1 ]
+}
+
+@test "V-022: an unreadable sound_file is reported, the row is stocked anyway" {
+  write_config 'sound = on' "sound_file = $BATS_TEST_TMPDIR/absent.oga"
+  stub_players
+  run_notifier PATH="$PLAYER_DIR:$SAFE_PATH" \
+    JIN_SESSION_ID=sess-22 JIN_NOTIFY_KIND=permission \
+    "$SCRIPT" listen
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"sound_file is not readable"* ]]
+  assert_no_file "$SOUND_LOG"
+  [ "$(wc -l <"$STOCK")" -eq 1 ]
+}
+
+@test "V-023: unknown keys, bad values and malformed lines are reported and skipped" {
+  write_config '# a comment' 'sound = maybe' 'colour = red' 'just-a-word'
+  stub_players
+  run_notifier PATH="$PLAYER_DIR:$SAFE_PATH" \
+    JIN_SESSION_ID=sess-23 JIN_NOTIFY_KIND=permission \
+    "$SCRIPT" listen
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"invalid sound=maybe"* ]]
+  [[ "$stderr" == *"unknown config key: colour"* ]]
+  [[ "$stderr" == *"malformed config line: just-a-word"* ]]
+  [ "$(wc -l <"$STOCK")" -eq 1 ]
+}
+
 # --- 異常系 --------------------------------------------------------------
 
 @test "V-013: a dead session is hidden from --list and pruned from the stock" {
@@ -215,6 +378,31 @@ field() { awk -F'\t' -v n="$1" 'NR==1{print $n}' "$STOCK"; }
   [[ "$stderr" == *"could not lock"* ]]
 }
 
+@test "V-030: a sound_command that fails never reaches the caller" {
+  write_config 'sound = on' \
+    'sound_command = no-such-command-here && printf "ran\n" >>"$CMD_LOG"'
+  run_notifier \
+    JIN_SESSION_ID=sess-30 JIN_NOTIFY_KIND=permission \
+    "$SCRIPT" listen
+  [ "$status" -eq 0 ]
+  assert_no_file "$CMD_LOG"
+  [ "$(wc -l <"$STOCK")" -eq 1 ]
+  grep -q $'^sess-30\t' "$STOCK"
+}
+
+@test "V-024: resolve_player gives up when PATH holds no player" {
+  mkdir -p "$BATS_TEST_TMPDIR/empty-bin"
+  # Absolute "$BASH": PATH here holds no player *and* no interpreter, so `env`
+  # would have nothing to exec.
+  run env -i PATH="$BATS_TEST_TMPDIR/empty-bin" HOME="$BATS_TEST_TMPDIR" \
+    "$BASH" -c '
+      source "$1"
+      resolve_player "$2" && echo "unexpectedly resolved"
+    ' _ "$SCRIPT" "$BATS_TEST_TMPDIR/ding.oga"
+  [ "$status" -eq 1 ]
+  [ -z "$output" ]
+}
+
 # --- 境界値 --------------------------------------------------------------
 
 @test "V-016: an empty stock shows the no-pending message" {
@@ -236,6 +424,36 @@ field() { awk -F'\t' -v n="$1" 'NR==1{print $n}' "$STOCK"; }
   chars=$(printf '%s' "$summary" | LC_ALL=C.UTF-8 wc -m)
   [ "$chars" -le 120 ]
   [ "$summary" = "$(printf '%s' "$summary" | tr -d '[:cntrl:]')" ]
+}
+
+@test "V-025: comments, odd spacing, quotes and a leading ~ all parse" {
+  touch "$BATS_TEST_TMPDIR/my ding.oga"
+  write_config \
+    '# notification sound' \
+    '   sound=on' \
+    '  sound_file  =  "~/my ding.oga"  ' \
+    ''
+  stub_players
+  run_notifier PATH="$PLAYER_DIR:$SAFE_PATH" \
+    JIN_SESSION_ID=sess-25 JIN_NOTIFY_KIND=permission \
+    "$SCRIPT" listen
+  [ "$status" -eq 0 ]
+  wait_for_file "$SOUND_LOG"
+  grep -qF "$BATS_TEST_TMPDIR/my ding.oga" "$SOUND_LOG"
+  [[ "$stderr" != *"config"* ]]
+}
+
+@test "V-026: aplay is used for WAV only, never for another container" {
+  stub_players aplay
+  run env -i PATH="$PLAYER_DIR" HOME="$BATS_TEST_TMPDIR" \
+    "$BASH" -c '
+      source "$1"
+      resolve_player "$2" && printf "wav: %s\n" "${PLAYER_CMD[*]}"
+      resolve_player "$3" || echo "oga: none"
+    ' _ "$SCRIPT" "$BATS_TEST_TMPDIR/x.wav" "$BATS_TEST_TMPDIR/x.oga"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"wav: aplay -q $BATS_TEST_TMPDIR/x.wav"* ]]
+  [[ "$output" == *"oga: none"* ]]
 }
 
 @test "V-018: stock_delete_exact is a no-op once the line was overwritten" {

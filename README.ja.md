@@ -19,6 +19,8 @@
   も消えません。
 - 各イベントでは **デスクトップ通知** も発行します。クリックするとそのセッションへ
   直接切り替わります。
+- 各イベントで **通知音** も鳴らします。既定ではシステム標準の音を鳴らし、off に
+  したり任意の音声ファイルを指定したりできます（[通知音](#通知音)を参照）。
 
 ## 必要要件
 
@@ -40,6 +42,11 @@
   号入力にフォールバックします。
 - **macOS**: `terminal-notifier` — クリックでの切り替えを有効にします（best-effort）。
   なくても通常の通知は表示されます。
+- **音声プレイヤー** — 通知音の再生に使います。`PATH` 上で最初に見つかった
+  `afplay` / `paplay` / `pw-play` / `ffplay` / `play`（sox）/ `aplay`（WAV のみ）
+  を使用します。1 つも無ければログを 1 行出して無音のまま続行します。音声デバイス
+  自体が無いヘッドレスなホストでは、`sound_command` で音を出せるマシンへ届けられま
+  す — [通知音](#通知音)を参照。
 
 ## インストール
 
@@ -112,6 +119,110 @@ fzf があれば一覧を絞り込み検索できます。なければ行番号�
 
 ## カスタマイズ
 
+### 通知音
+
+2 種別とも通知音を鳴らします。設定はこのプラグイン専用の config ファイルに書きます
+— プラグインプロセスは許可リスト環境で動き、ユーザーのシェルの環境変数は一切渡らな
+いため、環境変数は設定手段になりません:
+
+```
+~/.config/jind-ai-notifier/config
+```
+
+```ini
+# on | off — 既定: on。以下すべての総合スイッチです。
+sound = on
+
+# 鳴らす音。既定は以下のうち最初に読めたもの:
+#   /usr/share/sounds/freedesktop/stereo/{complete,message,bell}.oga
+#   /System/Library/Sounds/Glass.aiff
+# 先頭の ~/ は展開されます。
+sound_file = ~/sounds/ding.oga
+
+# 脱出口: 内蔵プレイヤーの代わりにこれを実行します（後述）。
+# sound_command = ...
+```
+
+このファイルは任意です — 書かなければシステム標準の音が鳴ります。書式は `key =
+value` の行で、`#` は行頭コメント専用（したがってパスやコマンド中の `#` は壊れませ
+ん）、値をクォートで囲めば前後の空白を保持できます。未知のキーや不正な値はプラグイ
+ンログに報告してスキップするだけで、dispatch を止めることはありません。
+
+鳴らす音が無い（`sound_file` 未設定かつシステム標準音も見つからない）場合も、鳴らす
+手段が無い（`PATH` に音声プレイヤーが無い）場合もエラーにはしません — ログを 1 行出
+し、そのままデスクトップ通知へ進みます。
+
+音が鳴らない理由を調べるには:
+
+```bash
+tail ~/.local/state/jind-ai/plugin-logs/jind-ai-notifier.log
+```
+
+#### カスタムコマンド（`sound_command`）
+
+ローカルでファイルを再生する方式が成立するのは、`jin` が動いているマシンと自分が座っ
+ているマシンが同じときだけです。ssh 越しではたいてい違います — スピーカーは接続の向
+こう側にあり、そこへ到達する手段は人によって異なります（ncat のリスナー、ssh コール
+バック、webhook、ターミナルベル）。そこで推測するのをやめ、`sound_command` で通知を
+自前のシェルスニペットに引き渡せるようにしました。設定されている場合、内蔵のファイ
+ル／プレイヤー経路は完全にスキップされます。
+
+スニペットは `bash -c` で実行され、環境変数として通知内容が渡ります。加えてプラグイ
+ン実行が元々持つ `JIN_*`（`JIN_SESSION_ID` / `JIN_TMUX_PANE_ID` / `JIN_BIN` など）も
+そのまま使えます:
+
+| 変数 | 値 |
+|------|-----|
+| `NOTIFIER_KIND` | `task-complete` または `permission` |
+| `NOTIFIER_NAME` | セッションの説明 |
+| `NOTIFIER_SUMMARY` | 最終アシスタントメッセージの断片（`permission` では空） |
+| `NOTIFIER_SOUND_FILE` | 解決済みの `sound_file` / 既定音。無ければ空 |
+
+**ターミナルベル** — セッションのペインに BEL を書き込むと、ssh の手元側の端末が鳴ら
+します。jin ホスト側に音声スタックは一切不要です:
+
+```ini
+sound_command = t=$(tmux -L jin display -p -t "$JIN_TMUX_PANE_ID" '#{pane_tty}') && [ -n "$t" ] && printf '\a' > "$t"
+```
+
+（tmux 側が `visual-bell off` であること、端末エミュレータ側で audible bell が有効で
+あることが条件です — 既定で無効な端末が多いので注意。）
+
+`-n "$t"` のガードは飾りではありません。ペインが既に無い場合 — 完了直後に kill された
+セッションなど — `tmux display -p` は何も出力せず exit 0 を返すため、ガード無しの形だ
+と空のファイル名へリダイレクトし、プラグインログに
+`bash: line 1: : No such file or directory` が残ります。
+
+**スピーカーのあるマシンでリスナーを待ち受ける** — 手元側で起動しておき:
+
+```bash
+ncat -lk 7777 --sh-exec 'paplay ~/sounds/ding.oga'   # macOS なら afplay
+```
+
+jin ホスト側から叩きます:
+
+```ini
+sound_command = printf '%s\n' "$NOTIFIER_KIND" | ncat -w1 --send-only 192.168.1.10 7777
+```
+
+手元のマシンに外から到達できない場合（ノート PC、NAT 配下）は、接続時にポートを転送
+して — `ssh -R 7777:localhost:7777 jin-host` — 送り先を `localhost 7777` にします。
+
+**ssh コールバック** — リスナー不要ですが、逆方向にログインできる鍵が必要です:
+
+```ini
+sound_command = ssh -o BatchMode=yes desktop 'paplay ~/sounds/ding.oga'
+```
+
+注意点:
+
+- `sound = off` はカスタムコマンドも止めます — 総合スイッチです。
+- コマンドは detached で起動します。デスクトップ通知を遅らせることはなく、ハングし
+  たスニペットは manifest のタイムアウト（90 秒）で実行ごと回収されます。
+- stdout は捨て、stderr はプラグインログに残ります — 挙動がおかしいときはそこを見て
+  ください。
+- 自分の権限で実行されます。config ファイルは自分だけが書ける状態にしておくこと。
+
 ### ポップアップサイズ
 
 このプラグインは `jind-ai-plugin.yaml` で `popup: { width: 70, height: 60 }` を宣言
@@ -171,6 +282,14 @@ rm ~/.local/state/jind-ai-notifier/stock.tsv
   ない `notify-send`（`desktop_notify`）、死んだセッション — いずれも stderr にログ
   して 0 を返します。通知 1 件のためにセッションのステータスパイプラインを止める価値
   はありません。
+- **ユーザー設定は自前の config ファイルで持つ。** プラグイン実行は許可リスト環境
+  （`PATH`/`HOME`/`USER`/`SHELL`/`LANG`/`TERM`/`LC_*`）を継承するだけで、ユーザーの
+  シェルの環境変数は一切渡りません。つまり環境変数は設定手段になりません —
+  `~/.config/<plugin>/config` を自分で読み（`load_config`）、パースエラーはすべて
+  fail-open にします。config のタイプミスでセッションのステータスパイプラインを止め
+  てはいけません。`play_sound` が `XDG_RUNTIME_DIR` を再構築しているのも同じ許可リス
+  トが理由です — これが無いと PulseAudio / PipeWire クライアントはソケットを見つけら
+  れず、黙って無音になります。
 - **状態はプラグインディレクトリの外に置く。** プラグインディレクトリではなく
   `~/.local/state/...` です: `jin plugin update` はディレクトリを丸ごと差し替えます
   し、そもそもプラグインの許可リスト環境は `XDG_STATE_HOME` を剥がします
