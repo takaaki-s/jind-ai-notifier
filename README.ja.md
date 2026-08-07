@@ -74,12 +74,11 @@ jin plugin install --link .
 
 ## 使い方
 
-このプラグインはマニフェストで 3 つの action を宣言しています:
+このプラグインはマニフェストで 2 つの action を宣言しています:
 
 | Action | 発火契機 | 動作 |
 |--------|----------|------|
 | `list` (default) | 手動 (`jin plugin run jind-ai-notifier` / パレット / キーバインド) | 未対応セッション一覧のポップアップを開く |
-| `sound-test` | 手動 | 通知音の設定が何に解決されたかを報告し、実際に鳴らす — [音は鳴っているのか？](#音は鳴っているのか) を参照 |
 | `listen` | `status_changed` イベント（自動、`listener: true` でパレット非表示） | ストックファイルの更新とデスクトップ通知の発行 |
 
 インストール後、プラグインが有効なら `listen` action が自動的にセッション
@@ -152,48 +151,7 @@ value` の行で、`#` は行頭コメント専用（したがってパスやコ
 手段が無い（`PATH` に音声プレイヤーが無い）場合もエラーにはしません — ログを 1 行出
 し、そのままデスクトップ通知へ進みます。
 
-#### 音は鳴っているのか？
-
-上に挙げた失敗はすべて意図的な「黙って何もしない」です。プレイヤーは detach される
-ので終了ステータスすら捨てられ、唯一残る 1 行のログもユーザーではなくプラグインログ
-へ向かいます。結果として、`sound_file` のタイプミスも、ミュートされたミキサーも、
-完璧に正しい設定も見分けがつきません — どれも「何も聞こえない」からです。ならば直接
-訊けばよい:
-
-```bash
-jin plugin run jind-ai-notifier sound-test
-```
-
-設定が何に解決されたかを報告し、続けて **フォアグラウンドで** 再生するポップアップが
-開きます。プレイヤーが非 0 で終了すればそう表示されます:
-
-```
-notifier: sound self-test
-
-  config         ~/.config/jind-ai-notifier/config
-  sound          on
-  sound_file     ~/sounds/ding.oga (from config)
-  player         paplay ~/sounds/ding.oga
-
-playing in the foreground (a real dispatch detaches it)...
-
-The player exited 0.
-If you heard nothing, the config is fine and the fault is downstream —
-mixer, output device, or volume.
-```
-
-実際の通知とまったく同じ経路を通るので、`sound_command` も実行されます — こちらは
-同期実行で、出力を表示し、[ターミナルベル](#カスタムコマンドsound_command)のレシピ
-が必要とする `JIN_TMUX_PANE_ID` も渡します。音の経路が明確に壊れている場合は非 0 で
-終了するため、目視だけでなくスクリプトからも使えます。
-
-`jin` も tmux もポップアップも介さず、シェルから直接同じレポートを得ることもできます:
-
-```bash
-~/.local/share/jind-ai/plugins/jind-ai-notifier/notifier.sh --sound-test
-```
-
-過去の dispatch が何を言っていたかは、これまで通りプラグインログに残っています:
+音が鳴らない理由を調べるには:
 
 ```bash
 tail ~/.local/state/jind-ai/plugin-logs/jind-ai-notifier.log
@@ -330,14 +288,14 @@ rm -rf ~/.local/state/jind-ai-notifier/stock.lock.d
 [`notifier.sh`](notifier.sh) に収まっています。自分のプラグインに取り入れる価値のあ
 る作法をいくつか挙げます:
 
-- **複数 action、1 スクリプト — argv で dispatch。** ユーザー向け action と
+- **2 action、1 スクリプト — argv で dispatch。** ユーザー向け action と
   event listener を `actions[]` に並べ、同じスクリプトを別 argv 動詞で
   呼び出します。`main()` は `$1` に対する平坦な `case` になり、共通
   ヘルパー（ロック / ストック I/O / サニタイズ）を `notify.sh` /
   `list.sh` に分割せずに 1 ファイルに集約できます。動詞ごとの動作は
   「使い方」の表を参照。
 - **ポップアップは `JIN_*` を継承しない。** tmux はポップアッププロセスを新規に起動
-  するため、`popup_self` は必要な値をすべてコマンドラインで渡します: env 代入プレ
+  するため、`mode_action` は必要な値をすべてコマンドラインで渡します: env 代入プレ
   フィックス（`env JIN_BIN=... JIN_SOCKET=...`）と、内側コマンド全体を **単一トーク
   ン** にまとめる `printf '%q '` です — `jin pane popup -- ...` は末尾引数を空白で再
   結合するため、そのままではパスが壊れます。
@@ -359,12 +317,6 @@ rm -rf ~/.local/state/jind-ai-notifier/stock.lock.d
   `~/.local/state/...` です: `jin plugin update` はディレクトリを丸ごと差し替えます
   し、そもそもプラグインの許可リスト環境は `XDG_STATE_HOME` を剥がします
   （`STATE_DIR` の上のコメントを参照）。
-- **「静けさ」を見る手段を同梱する。** 音の経路はすべて fail-open かつ detach で、
-  それは dispatch としては正しいがユーザーには何の役にも立ちません — パスのタイプ
-  ミスもミュートされたミキサーも「何も起きない」という同じ顔で現れます。そこで
-  `sound-test` を同梱しました。設定の優先順位は本番とまったく同じ経路を辿りつつ、
-  解決結果を逐一報告し、プレイヤーをフォアグラウンドで実行します。静かにしか失敗
-  できないサブシステムを持つなら、要求されたときだけ大声で失敗する動詞を与えること。
 - **ロックは移植可能に書く。さもないと Linux 専用のつもりが macOS ではデータ競合に
   なる。** `flock(1)` は util-linux 同梱なので素の macOS には単に存在しません。そこで
   ロックなしに続行するのは fail-open ではありません — `stock_upsert` は
