@@ -24,23 +24,34 @@
 
 bats_require_minimum_version 1.5.0
 
-# The mkdir lock tier only engages where flock(1) is genuinely absent, and
-# `command -v` cannot be fooled by a stub — so the flock-less tests run against
-# a PATH that mirrors the system bins with that one command left out. Built
-# once per file: it is a symlink per entry of /usr/bin.
-setup_file() {
-  NO_FLOCK_BIN="$BATS_FILE_TMPDIR/no-flock-bin"
-  mkdir -p "$NO_FLOCK_BIN"
-  local d f
+# bin_farm <dir> <omit>... — mirror the system bins into <dir> with the named
+# commands left out.
+#
+# `command -v` cannot be fooled by a stub, so a fallback that only engages when
+# a command is missing can only be tested against a PATH where it really is.
+# Emptying PATH instead would take the shebang's interpreter with it, so mirror
+# everything and subtract. Built once per file: a symlink per entry of /usr/bin.
+bin_farm() {
+  local dir="$1" omit d f
+  shift
+  omit=" $* "
+  mkdir -p "$dir"
   for d in /usr/bin /bin; do
     [ -d "$d" ] || continue
     for f in "$d"/*; do
-      if [ -x "$f" ] && [ "${f##*/}" != flock ]; then
-        ln -sf "$f" "$NO_FLOCK_BIN/${f##*/}" 2>/dev/null || true
+      if [ -x "$f" ] && [[ "$omit" != *" ${f##*/} "* ]]; then
+        ln -sf "$f" "$dir/${f##*/}" 2>/dev/null || true
       fi
     done
   done
-  export NO_FLOCK_BIN
+}
+
+setup_file() {
+  NO_FLOCK_BIN="$BATS_FILE_TMPDIR/no-flock-bin"
+  NO_PLAYER_BIN="$BATS_FILE_TMPDIR/no-player-bin"
+  bin_farm "$NO_FLOCK_BIN" flock
+  bin_farm "$NO_PLAYER_BIN" afplay paplay pw-play ffplay play aplay
+  export NO_FLOCK_BIN NO_PLAYER_BIN
 }
 
 setup() {
@@ -280,6 +291,39 @@ field() { awk -F'\t' -v n="$1" 'NR==1{print $n}' "$STOCK"; }
   [ "$(wc -l <"$STOCK")" -eq 12 ]
   [ "$(sort -u "$STOCK" | wc -l)" -eq 12 ]
   [ ! -d "$LOCK_DIR" ]
+}
+
+@test "V-038: the self-test names the file and player, and plays in-process" {
+  : >"$BATS_TEST_TMPDIR/ding.oga"
+  write_config 'sound = on' "sound_file = $BATS_TEST_TMPDIR/ding.oga"
+  stub_players paplay
+  run_notifier PATH="$PLAYER_DIR:$SAFE_PATH" "$SCRIPT" --sound-test </dev/null
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"sound          on"* ]]
+  [[ "$output" == *"$BATS_TEST_TMPDIR/ding.oga (from config)"* ]]
+  [[ "$output" == *"paplay $BATS_TEST_TMPDIR/ding.oga"* ]]
+  # No wait_for_file: a detached player is exactly what this verb must not do,
+  # so the log has to be there the moment the script has exited.
+  [ -s "$SOUND_LOG" ]
+}
+
+@test "V-039: the self-test runs sound_command with the notification in its env" {
+  write_config 'sound = on' \
+    'sound_command = printf "%s|%s\n" "$NOTIFIER_KIND" "$NOTIFIER_NAME"'
+  run_notifier "$SCRIPT" --sound-test </dev/null
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"task-complete|sound self-test"* ]]
+  [[ "$output" == *"exited 0"* ]]
+}
+
+@test "V-040: the sound-test action opens a popup that re-execs the inner verb" {
+  run_notifier JIN_TMUX_PANE_ID='%42' "$SCRIPT" sound-test </dev/null
+  [ "$status" -eq 0 ]
+  grep -q "pane popup --here" "$STUB_LOG"
+  grep -qF -- "--sound-test" "$STUB_LOG"
+  # The tmux-bell recipe this plugin documents reads JIN_TMUX_PANE_ID, and a
+  # popup inherits no JIN_* of its own — so it has to travel on the argv.
+  grep -qF "JIN_TMUX_PANE_ID=%42" "$STUB_LOG"
 }
 
 # --- 準正常系 ------------------------------------------------------------
@@ -536,6 +580,40 @@ field() { awk -F'\t' -v n="$1" 'NR==1{print $n}' "$STOCK"; }
   assert_no_file "$CMD_LOG"
   [ "$(wc -l <"$STOCK")" -eq 1 ]
   grep -q $'^sess-30\t' "$STOCK"
+}
+
+@test "V-041: the self-test reports sound = off and fails" {
+  write_config 'sound = off'
+  run_notifier "$SCRIPT" --sound-test </dev/null
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"sound is off"* ]]
+  assert_no_file "$SOUND_LOG"
+}
+
+@test "V-042: the self-test names an unreadable sound_file and fails" {
+  write_config 'sound = on' 'sound_file = ~/no-such-sound.oga'
+  stub_players
+  run_notifier PATH="$PLAYER_DIR:$SAFE_PATH" "$SCRIPT" --sound-test </dev/null
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no-such-sound.oga (NOT readable)"* ]]
+  assert_no_file "$SOUND_LOG"
+}
+
+@test "V-043: the self-test reports an absent audio player and fails" {
+  : >"$BATS_TEST_TMPDIR/ding.oga"
+  write_config 'sound = on' "sound_file = $BATS_TEST_TMPDIR/ding.oga"
+  run_notifier PATH="$STUB_DIR:$NO_PLAYER_BIN" "$SCRIPT" --sound-test </dev/null
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"player         (none found)"* ]]
+}
+
+@test "V-044: the self-test surfaces a sound_command's exit status" {
+  # The mirror image of V-030: a real dispatch detaches the command and drops
+  # its status on the floor, which is precisely why this verb has to keep it.
+  write_config 'sound = on' 'sound_command = exit 3'
+  run_notifier "$SCRIPT" --sound-test </dev/null
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"exited 3"* ]]
 }
 
 @test "V-024: resolve_player gives up when PATH holds no player" {
