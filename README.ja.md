@@ -29,12 +29,11 @@
   します。加えて `jin pane popup --here`、`jin session focus`、
   `JIN_NOTIFY_KIND` / caller-tmux 環境変数に依存します。
 - **bash 4+**
-- **flock**（util-linux） — ストックファイルへの書き込みを直列化します。コマンドが
-  存在しない環境（素の macOS 等）でも動作しますが、ロックなしで更新し stderr に警告を
-  出します — `brew install flock` で直列化が有効になります。一次対象は Linux で、
-  macOS は best-effort です。
 - **Linux**: クリックでの切り替えには、`notify-send` と **action 対応の** 通知
   デーモン（dunst / mako / GNOME Shell など）が必要です。
+
+ストックファイルへの書き込みはどのプラットフォームでも直列化されます。追加で
+インストールするものはありません（[状態 / ファイル](#状態--ファイル)を参照）。
 
 任意:
 
@@ -259,6 +258,30 @@ jin の [Popup Sizes ガイド](https://github.com/takaaki-s/jind-ai/blob/main/d
 rm ~/.local/state/jind-ai-notifier/stock.tsv
 ```
 
+### ロック
+
+セッションは互いに独立して終了するため、2 つの実行が同時にストックを更新すること
+があります。`stock_upsert` は read-modify-write なので、直列化しなければ 2 件のうち
+1 件が黙って消えます。そこで書き込み側はストックの隣にある排他ロックを取ります。
+実装はマシンが対応している方の層が選ばれます:
+
+| 層 | ロック | 使われる条件 |
+|----|--------|--------------|
+| `flock(1)` | `stock.lock` | コマンドが存在するとき — Linux 全般、および Homebrew の `flock` / `util-linux` を入れた macOS（keg-only のパスも探すので `PATH` に無くて構いません） |
+| `mkdir(2)` | `stock.lock.d` | `flock` が無いとき — 素の macOS。`mkdir` はあらゆる POSIX ファイルシステムでアトミックであり、排他ロックに必要なのはそれだけです |
+
+どちらも 5 秒で諦め、プラグインのタイムアウトを食い潰すより更新をスキップします。
+追加インストールは不要で、正常系では何もログしません — 自分のポップアップにロック
+の話を書き散らす notifier は、黙っている notifier より悪いからです。
+
+`mkdir` ロックを保持したまま kill された実行はディレクトリを残します。次の実行が
+「生きているプロセスが誰も名乗り出ていない」ことを検出し、まず 5 秒待ち切ってから
+1 度だけ回収します — 単に遅いだけの保持者を壊すことはありません。手で消したい場合:
+
+```bash
+rm -rf ~/.local/state/jind-ai-notifier/stock.lock.d
+```
+
 ## example として
 
 このリポジトリは jind-ai のプラグイン機構のリファレンス example です。すべては
@@ -294,6 +317,14 @@ rm ~/.local/state/jind-ai-notifier/stock.tsv
   `~/.local/state/...` です: `jin plugin update` はディレクトリを丸ごと差し替えます
   し、そもそもプラグインの許可リスト環境は `XDG_STATE_HOME` を剥がします
   （`STATE_DIR` の上のコメントを参照）。
+- **ロックは移植可能に書く。さもないと Linux 専用のつもりが macOS ではデータ競合に
+  なる。** `flock(1)` は util-linux 同梱なので素の macOS には単に存在しません。そこで
+  ロックなしに続行するのは fail-open ではありません — `stock_upsert` は
+  read-modify-write なので、2 セッションが同時に終わると 2 件のうち 1 件が落ちます。
+  `with_lock` は代わりに `mkdir` ロックへフォールバックします。`mkdir(2)` はあらゆる
+  POSIX ファイルシステムでアトミックです（[ロック](#ロック)を参照）。この教訓は一般化
+  できます: 「見つからないがこのまま続行する」と stderr へ書く前に、その stderr を
+  *誰か* が読んでいるのか、そして続行の代償が実際に何なのかを詰めることです。
 
 ## 開発
 
