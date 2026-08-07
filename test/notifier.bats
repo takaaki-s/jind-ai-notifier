@@ -39,11 +39,25 @@ bin_farm() {
   for d in /usr/bin /bin; do
     [ -d "$d" ] || continue
     for f in "$d"/*; do
-      if [ -x "$f" ] && [[ "$omit" != *" ${f##*/} "* ]]; then
+      # `! -e`: on a merged-usr Linux /bin *is* /usr/bin, so the second pass
+      # would re-fork ln for all ~850 entries to no effect. Skipping what is
+      # already linked also gives the earlier directory precedence, matching
+      # the PATH order these farms stand in for.
+      if [ -x "$f" ] && [ ! -e "$dir/${f##*/}" ] && [[ "$omit" != *" ${f##*/} "* ]]; then
         ln -sf "$f" "$dir/${f##*/}" 2>/dev/null || true
       fi
     done
   done
+}
+
+# dead_pid — echo a PID that is provably not running: spawn a trivial child and
+# reap it before handing its number over.
+dead_pid() {
+  local p
+  ( : ) &
+  p=$!
+  wait "$p" 2>/dev/null || true
+  printf '%s' "$p"
 }
 
 setup_file() {
@@ -509,11 +523,7 @@ field() { awk -F'\t' -v n="$1" 'NR==1{print $n}' "$STOCK"; }
 
 @test "V-034: with no flock a lock whose owner died is reclaimed" {
   mkdir -p "$LOCK_DIR"
-  # A PID that is provably gone — spawned and reaped before we record it.
-  ( : ) &
-  dead=$!
-  wait "$dead" 2>/dev/null || true
-  printf '%s\n' "$dead" >"$LOCK_DIR/pid"
+  dead_pid >"$LOCK_DIR/pid"
 
   start=$SECONDS
   run_notifier PATH="$NO_FLOCK_PATH" \
@@ -551,10 +561,7 @@ field() { awk -F'\t' -v n="$1" 'NR==1{print $n}' "$STOCK"; }
   # we sampled exits, its successor takes the directory, and we would break a
   # live lock. lock_owner_gone must notice the claim changed.
   mkdir -p "$LOCK_DIR"
-  ( : ) &
-  dead=$!
-  wait "$dead" 2>/dev/null || true
-  printf '%s\n' "$dead" >"$LOCK_DIR/pid"
+  dead_pid >"$LOCK_DIR/pid"
 
   run env -i PATH="$NO_FLOCK_PATH" HOME="$BATS_TEST_TMPDIR" \
     LOCK_DIR="$LOCK_DIR" LIVE="$$" \
@@ -693,7 +700,8 @@ field() { awk -F'\t' -v n="$1" 'NR==1{print $n}' "$STOCK"; }
     "$BASH" -c '
       source "$1"
       FLOCK_CANDIDATES=("$2")
-      resolve_flock || echo "none"
+      resolve_flock
+      printf "%s" "${FLOCK_BIN:-none}"
     ' _ "$SCRIPT" "$keg"
   [ "$status" -eq 0 ]
   [ "$output" = "$keg" ]

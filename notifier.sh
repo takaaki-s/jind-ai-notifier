@@ -83,36 +83,39 @@ FLOCK_CANDIDATES=(
   /usr/local/opt/util-linux/bin/flock
 )
 
-# resolve_flock — echo the flock(1) to use, or nothing when there is none.
+# resolve_flock — set FLOCK_BIN to the flock(1) to use, or "" when there is
+# none. Memoised the same way load_config is: with_lock runs on every event and
+# up to N+1 times inside a single popup, while PATH does not move under a
+# running process.
+FLOCK_BIN=""
+FLOCK_RESOLVED=0
+
 resolve_flock() {
   local candidate
-  if command -v flock >/dev/null 2>&1; then
-    command -v flock
-    return 0
-  fi
+  [ "$FLOCK_RESOLVED" -eq 1 ] && return 0
+  FLOCK_RESOLVED=1
+  FLOCK_BIN=$(command -v flock 2>/dev/null) && return 0
   for candidate in "${FLOCK_CANDIDATES[@]}"; do
-    if [ -x "$candidate" ]; then printf '%s' "$candidate"; return 0; fi
+    if [ -x "$candidate" ]; then FLOCK_BIN="$candidate"; return 0; fi
   done
 }
 
 # with_lock <cmd...> — run <cmd...> under an exclusive lock on the stock.
 with_lock() {
-  local flock_bin
   mkdir -p "$(dirname "$STOCK")"
-  flock_bin=$(resolve_flock)
-  if [ -n "$flock_bin" ]; then
-    with_flock "$flock_bin" "$@"
+  resolve_flock
+  if [ -n "$FLOCK_BIN" ]; then
+    with_flock "$@"
   else
     with_mkdir_lock "$@"
   fi
 }
 
 with_flock() {
-  local flock_bin="$1" lock
-  shift
+  local lock
   lock=$(lock_path)
   {
-    if ! "$flock_bin" -w "$LOCK_WAIT" 9; then
+    if ! "$FLOCK_BIN" -w "$LOCK_WAIT" 9; then
       echo "notifier: could not lock $lock within ${LOCK_WAIT}s; skipping (fail-open)" >&2
       return 0
     fi
@@ -489,6 +492,25 @@ play_sound() {
 
 sound_test_row() { printf '  %-14s %s\n' "$1" "$2"; }
 
+# report_exec <subject> <ok-hint> <cmd...> — run <cmd...> in the foreground and
+# say what came of it. The exit status is the answer the user came for, so it
+# decides ours: non-zero means the sound path is provably broken.
+report_exec() {
+  local subject="$1" hint="$2" rc=0
+  shift 2
+  # `|| rc=$?`, not an if/else: past `fi` the status on hand is the compound's
+  # own, not the condition's, and the real code is the whole point here.
+  "$@" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    # Hint on its own line: the two subjects differ in width, so wrapping it
+    # against the verdict would break at a different column for each.
+    printf '\n%s exited 0.\n%s\n' "$subject" "$hint"
+    return 0
+  fi
+  printf '\n%s exited %d. That is why you hear nothing.\n' "$subject" "$rc"
+  return 1
+}
+
 # mode_sound_test — the report. Returns non-zero when the sound path is
 # provably broken, so it is usable from a script and not only by eye.
 mode_sound_test() {
@@ -507,25 +529,24 @@ mode_sound_test() {
     return 1
   fi
 
-  local file rc=0
+  local file
   file=$(resolve_sound_file)
-  ensure_runtime_dir
 
   # Mirrors play_sound's precedence exactly — a self-test that took a different
-  # path through the config would be worse than no self-test at all.
+  # path through the config would be worse than no self-test at all. That
+  # includes what is *not* done on each branch: play_sound reaches
+  # ensure_runtime_dir only on the built-in player tier, so a sound_command
+  # must see XDG_RUNTIME_DIR exactly as unset here as it would in a dispatch.
   if [ -n "$CFG_SOUND_COMMAND" ]; then
     sound_test_row 'sound_command' "$CFG_SOUND_COMMAND"
     sound_test_row 'sound_file' "${file:-(none — your command may not need one)}"
     printf '\nrunning sound_command in the foreground (a real dispatch detaches it\nand discards its output)...\n'
-    if sound_command_exec task-complete 'sound self-test' \
-        'This is where the last assistant message would go.' "$file"; then
-      printf '\nsound_command exited 0. If you heard nothing, the fault is inside the\ncommand — run it by hand with the same NOTIFIER_* variables.\n'
-    else
-      rc=$?
-      printf '\nsound_command exited %d. That is why you hear nothing.\n' "$rc"
-      rc=1
-    fi
-    return "$rc"
+    report_exec 'sound_command' \
+      'If you heard nothing, the fault is inside the command — run it by hand
+with the same NOTIFIER_* variables.' \
+      sound_command_exec task-complete 'sound self-test' \
+        'This is where the last assistant message would go.' "$file"
+    return
   fi
 
   if [ -z "$file" ]; then
@@ -552,15 +573,12 @@ mode_sound_test() {
   fi
   sound_test_row 'player' "${PLAYER_CMD[*]}"
 
+  ensure_runtime_dir
   printf '\nplaying in the foreground (a real dispatch detaches it)...\n'
-  if "${PLAYER_CMD[@]}"; then
-    printf '\nThe player exited 0. If you heard nothing, the config is fine and the\nfault is downstream — mixer, output device, or volume.\n'
-  else
-    rc=$?
-    printf '\nThe player exited %d. That is why you hear nothing.\n' "$rc"
-    rc=1
-  fi
-  return "$rc"
+  report_exec 'The player' \
+    'If you heard nothing, the config is fine and the fault is downstream —
+mixer, output device, or volume.' \
+    "${PLAYER_CMD[@]}"
 }
 
 # mode_sound_test_inner — what the popup runs. tmux closes a popup the instant

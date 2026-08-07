@@ -185,8 +185,9 @@ notifier: sound self-test
 
 playing in the foreground (a real dispatch detaches it)...
 
-The player exited 0. If you heard nothing, the config is fine and the
-fault is downstream — mixer, output device, or volume.
+The player exited 0.
+If you heard nothing, the config is fine and the fault is downstream —
+mixer, output device, or volume.
 ```
 
 It takes exactly the path a real notification takes, so `sound_command` is run
