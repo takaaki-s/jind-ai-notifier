@@ -77,13 +77,16 @@ jin plugin install --link .
 
 ## Usage
 
-The plugin declares three actions in its manifest:
+The plugin declares two actions in its manifest:
 
 | Action | Fires | What it does |
 |--------|-------|--------------|
 | `list` (default) | manual (`jin plugin run jind-ai-notifier` / palette / keybinding) | opens the pending-sessions popup |
-| `sound-test` | manual | reports what your sound config resolved to and plays it — see [Is the sound working?](#is-the-sound-working) |
 | `listen` | `status_changed` events (automatic; `listener: true`, hidden from the palette) | maintains the stock file and fires the desktop notification |
+
+The script carries a third verb, `sound-test`, that is deliberately **not** an
+action — no manifest entry, so no palette entry and no popup. You run it by
+hand from a shell; see [Is the sound working?](#is-the-sound-working).
 
 You get the desktop notifications automatically once the plugin is
 installed and enabled — the `listen` action wires itself to every session
@@ -166,14 +169,14 @@ Every failure above is a deliberate, silent no-op: the player is detached, so
 even its exit status is discarded, and the one line that does get logged goes
 to the plugin log rather than to you. A typo'd `sound_file`, a muted mixer and
 a perfectly good setup are therefore indistinguishable — you hear nothing
-either way. So ask directly:
+either way. So ask directly, from a shell:
 
 ```bash
-jin plugin run jind-ai-notifier sound-test
+~/.local/share/jind-ai/plugins/jind-ai-notifier/notifier.sh sound-test
 ```
 
-It opens a popup that reports what your config resolved to and then plays it
-**in the foreground**, so a player that exits non-zero says so:
+It reports what your config resolved to and then plays it **in the
+foreground**, so a player that exits non-zero says so:
 
 ```
 notifier: sound self-test
@@ -191,16 +194,22 @@ mixer, output device, or volume.
 ```
 
 It takes exactly the path a real notification takes, so `sound_command` is run
-too — synchronously, with its output shown and `JIN_TMUX_PANE_ID` passed
-through, which is what the [terminal bell](#custom-command-sound_command)
-recipe needs. The verb exits non-zero when the sound path is provably broken,
-so it works from a script as well as by eye.
+too — synchronously, with its output shown. The verb exits non-zero when the
+sound path is provably broken, so it works from a script as well as by eye.
 
-Straight from a shell — no `jin`, no tmux, no popup — the same report comes
-from the script itself:
+There is no `jin plugin run` form and no palette entry: `sound-test` is not in
+the manifest's `actions[]` at all. A diagnostic is something you reach for
+once, on purpose, with a shell already in front of you — a popup would close
+over its report, and a palette entry would cost everyone a permanent line for
+it.
+
+That does mean a `sound_command` reading `JIN_TMUX_PANE_ID` — the [terminal
+bell](#custom-command-sound_command) recipe does — finds it empty here, since
+your shell is not a plugin dispatch. Supply it yourself to test that one:
 
 ```bash
-~/.local/share/jind-ai/plugins/jind-ai-notifier/notifier.sh --sound-test
+JIN_TMUX_PANE_ID=$(tmux -L jin display -p '#{pane_id}') \
+  ~/.local/share/jind-ai/plugins/jind-ai-notifier/notifier.sh sound-test
 ```
 
 And the plugin log still holds what past dispatches said:
@@ -343,14 +352,14 @@ This repository is the reference example for jind-ai's plugin mechanism.
 Everything lives in [`notifier.sh`](notifier.sh); a few conventions worth
 copying into your own plugin:
 
-- **Many actions, one script — dispatch on argv.** The user-facing
-  actions and the event listener sit side-by-side in `actions[]`, each
+- **Two actions, one script — dispatch on argv.** The user-facing
+  action and the event listener sit side-by-side in `actions[]`, each
   invoking the same script with a different verb. `main()` is a flat
   `case` over `$1`, which keeps the shared helpers (locking, stock I/O,
   sanitising) in one file without splitting into `notify.sh` /
   `list.sh`. See the Usage table for what each verb does.
 - **Popups don't inherit `JIN_*`.** tmux spawns the popup process fresh, so
-  `popup_self` passes everything it needs on the command line: an
+  `mode_action` passes everything it needs on the command line: an
   env-assignment prefix (`env JIN_BIN=... JIN_SOCKET=...`) plus `printf '%q '`
   to collapse the whole inner command into a **single token** — `jin pane popup
   -- ...` re-joins trailing arguments with spaces, which would corrupt paths.
@@ -373,12 +382,17 @@ copying into your own plugin:
   plugin dir: `jin plugin update` replaces the directory wholesale, and the
   plugin's allowlisted environment strips `XDG_STATE_HOME` anyway (see the
   comment above `STATE_DIR`).
-- **Ship a way to see the silence.** Everything in the sound path fails open
-  and detached, which is right for a dispatch and useless for a user: a typo'd
-  path and a muted mixer both present as nothing happening. So the plugin also
-  ships `sound-test`, which walks the same config precedence but reports each
-  resolution and runs the player in the foreground. If a subsystem of yours can
-  only fail quietly, give it a verb that fails loudly on request.
+- **Ship a way to see the silence — but not everything is an action.**
+  Everything in the sound path fails open and detached, which is right for a
+  dispatch and useless for a user: a typo'd path and a muted mixer both present
+  as nothing happening. So the plugin also ships `sound-test`, which walks the
+  same config precedence but reports each resolution and runs the player in the
+  foreground. Note where it lives: `main()` handles the verb, `actions[]` does
+  not declare it. `actions[]` is a **palette contract**, not an index of what
+  your script can do — a diagnostic you reach for once a year does not earn a
+  permanent entry in everyone's action list, and a popup would close over the
+  report you opened it for. Leaving a verb out of the manifest is a design
+  choice available to you, not an omission.
 - **Lock portably, or your Linux-only helper is a macOS data race.** `flock(1)`
   is util-linux, so it is simply absent from a stock macOS. Running unlocked
   there is not fail-open: `stock_upsert` is a read-modify-write, so two

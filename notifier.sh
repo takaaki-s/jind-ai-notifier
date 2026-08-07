@@ -2,7 +2,7 @@
 # jind-ai-notifier — per-session "latest notification" stock for jind-ai (jin).
 #
 # This plugin doubles as the official example for jind-ai's plugin mechanism.
-# One file, a handful of verbs — each dispatched via the manifest's actions[]:
+# One file, four verbs — two of them dispatched via the manifest's actions[]:
 #
 #   1. `notifier.sh listen` — event listener (schema-v2 `listener: true`
 #      action, subscribes to status_changed via manifest `on:`). Keeps at
@@ -14,16 +14,15 @@
 #   2. `notifier.sh list` — user-invoked action (default). Opens a tmux
 #      popup over the caller's own pane listing sessions with pending
 #      notifications; picking one focuses it and consumes the entry.
-#   3. `notifier.sh sound-test` — user-invoked action. Same popup, but it
-#      reports what the sound config resolved to and plays it in the
-#      foreground. Everything in the dispatch-time sound path is a silent
-#      fail-open no-op, so without this a typo'd sound_file and a muted
-#      mixer are indistinguishable: you hear nothing either way.
-#   4. `notifier.sh --list <stock-file>` / `--sound-test` — the inner UIs
-#      that run inside the popup. tmux spawns them fresh, so they inherit
-#      NO JIN_* env vars; everything they need travels on the command line
-#      (see popup_self). `--sound-test` is also the shell-friendly entry
-#      point: it needs no jin, no tmux, and no popup.
+#   3. `notifier.sh --list <stock-file>` — inner list UI that runs inside
+#      the popup. tmux spawns it fresh, so it inherits NO JIN_* env vars;
+#      everything it needs travels on its command line (see mode_action).
+#   4. `notifier.sh sound-test` — sound diagnostic, and the one verb with
+#      NO manifest action behind it: not in actions[], so not in the
+#      palette and never dispatched. You run it by hand from a shell.
+#      Everything in the dispatch-time sound path is a silent fail-open
+#      no-op, so without it a typo'd sound_file and a muted mixer are
+#      indistinguishable — you hear nothing either way.
 #
 # Conventions worth copying into your own plugin:
 #   - Call back into jin via "${JIN_BIN:-jin}": the `jin` on PATH may be older
@@ -489,6 +488,11 @@ play_sound() {
 # resolved to, runs the player (or the command) in the foreground, and reports
 # the exit status. Nothing else calls it, so being loud and slow here costs the
 # dispatch path nothing.
+#
+# It is deliberately absent from the manifest. A diagnostic is something you
+# reach for once, on purpose, when a shell is already in front of you — putting
+# it in the palette would price a permanent entry into everyone's action list
+# for that, and a popup would throw the report away the moment it closed.
 
 sound_test_row() { printf '  %-14s %s\n' "$1" "$2"; }
 
@@ -581,16 +585,6 @@ mixer, output device, or volume.' \
     "${PLAYER_CMD[@]}"
 }
 
-# mode_sound_test_inner — what the popup runs. tmux closes a popup the instant
-# its command exits, so hold it open for a human; piping the verb into a script
-# must not block, hence the tty test.
-mode_sound_test_inner() {
-  local rc=0
-  mode_sound_test || rc=$?
-  if [ -t 0 ]; then wait_key; fi
-  return "$rc"
-}
-
 # ---------------------------------------------------------------------------
 # desktop notification (best-effort, three tiers)
 
@@ -666,28 +660,20 @@ mode_listener() {
 }
 
 # ---------------------------------------------------------------------------
-# mode 2: actions — re-exec ourselves inside a popup over the caller's own pane
+# mode 2: action — open the list popup over the caller's own pane
 
-# popup_self <title> <argv...> — the shared half of every user-facing action.
-# Pre-quotes the whole inner command into ONE token: `jin pane popup -- ...`
-# joins trailing args with spaces, which would mangle paths with whitespace.
-# The env-assignment prefix carries the JIN_* the inner process needs — tmux
-# spawns it fresh, so it inherits none of ours. JIN_TMUX_PANE_ID travels too:
-# the documented tmux-bell sound_command needs it, and a self-test that could
-# not exercise the recipe it ships with would be a poor self-test.
-popup_self() {
-  local title="$1" dir self inner
-  shift
+mode_action() {
+  local dir self inner
   dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
   self="$dir/$(basename "${BASH_SOURCE[0]}")"
+  # Pre-quote the whole inner command into ONE token: `jin pane popup -- ...`
+  # joins trailing args with spaces, which would mangle paths with whitespace.
+  # The env-assignment prefix hands JIN_BIN/JIN_SOCKET through to the popup
+  # process, which inherits none of our JIN_* variables.
   inner=$(printf '%q ' env "JIN_BIN=$JIN" "JIN_SOCKET=${JIN_SOCKET:-}" \
-    "JIN_TMUX_PANE_ID=${JIN_TMUX_PANE_ID:-}" "$self" "$@")
-  exec "$JIN" pane popup --here --title "$title" -- "$inner"
+    "$self" --list "$STOCK")
+  exec "$JIN" pane popup --here --title " notifier " -- "$inner"
 }
-
-mode_action() { popup_self " notifier " --list "$STOCK"; }
-
-mode_sound_test_action() { popup_self " sound test " --sound-test; }
 
 # ---------------------------------------------------------------------------
 # mode 3: inner list UI (runs inside the tmux popup)
@@ -805,20 +791,23 @@ mode_list() {
 # ---------------------------------------------------------------------------
 
 main() {
-  # Inner verbs (`--`-prefixed): what popup_self re-execs. Never in the
-  # manifest — but `--sound-test` is also the way to run the self-test straight
-  # from a shell, where it needs no jin, no tmux and no popup at all.
-  case "${1:-}" in
-    --list)       shift; mode_list "$@"; return ;;
-    --sound-test) mode_sound_test_inner; return ;;
-  esac
+  # Inner verb (`--`-prefixed): what mode_action re-execs inside the popup.
+  # Never in the manifest.
+  if [ "${1:-}" = "--list" ]; then
+    shift
+    mode_list "$@"
+    return
+  fi
   # Manifest v2 actions[] pass one of the action verbs as argv[1]. The manifest
   # pins `jin: ">=0.8.0"`, so every real dispatch path lands here with a verb.
   case "${1:-}" in
-    list)       mode_action ;;
-    sound-test) mode_sound_test_action ;;
-    listen)     mode_listener ;;
-    *)          return 0 ;; # unknown verbs: ignore (compat contract)
+    list)   mode_action ;;
+    listen) mode_listener ;;
+    # Deliberately NOT a manifest action: no palette entry, no popup, no
+    # dispatch. A diagnostic you run by hand, so its report goes to the
+    # terminal you ran it from and its exit status reaches your shell.
+    sound-test) mode_sound_test ;;
+    *)      return 0 ;; # unknown verbs: ignore (compat contract)
   esac
 }
 

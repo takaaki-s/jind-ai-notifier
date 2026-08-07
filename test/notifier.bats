@@ -311,7 +311,7 @@ field() { awk -F'\t' -v n="$1" 'NR==1{print $n}' "$STOCK"; }
   : >"$BATS_TEST_TMPDIR/ding.oga"
   write_config 'sound = on' "sound_file = $BATS_TEST_TMPDIR/ding.oga"
   stub_players paplay
-  run_notifier PATH="$PLAYER_DIR:$SAFE_PATH" "$SCRIPT" --sound-test </dev/null
+  run_notifier PATH="$PLAYER_DIR:$SAFE_PATH" "$SCRIPT" sound-test </dev/null
   [ "$status" -eq 0 ]
   [[ "$output" == *"sound          on"* ]]
   [[ "$output" == *"$BATS_TEST_TMPDIR/ding.oga (from config)"* ]]
@@ -324,20 +324,33 @@ field() { awk -F'\t' -v n="$1" 'NR==1{print $n}' "$STOCK"; }
 @test "V-039: the self-test runs sound_command with the notification in its env" {
   write_config 'sound = on' \
     'sound_command = printf "%s|%s\n" "$NOTIFIER_KIND" "$NOTIFIER_NAME"'
-  run_notifier "$SCRIPT" --sound-test </dev/null
+  run_notifier "$SCRIPT" sound-test </dev/null
   [ "$status" -eq 0 ]
   [[ "$output" == *"task-complete|sound self-test"* ]]
   [[ "$output" == *"exited 0"* ]]
 }
 
-@test "V-040: the sound-test action opens a popup that re-execs the inner verb" {
-  run_notifier JIN_TMUX_PANE_ID='%42' "$SCRIPT" sound-test </dev/null
+@test "V-040: sound-test reports in-process and never opens a popup" {
+  : >"$BATS_TEST_TMPDIR/ding.oga"
+  write_config 'sound = on' "sound_file = $BATS_TEST_TMPDIR/ding.oga"
+  stub_players paplay
+  run_notifier PATH="$PLAYER_DIR:$SAFE_PATH" "$SCRIPT" sound-test </dev/null
   [ "$status" -eq 0 ]
-  grep -q "pane popup --here" "$STUB_LOG"
-  grep -qF -- "--sound-test" "$STUB_LOG"
-  # The tmux-bell recipe this plugin documents reads JIN_TMUX_PANE_ID, and a
-  # popup inherits no JIN_* of its own — so it has to travel on the argv.
-  grep -qF "JIN_TMUX_PANE_ID=%42" "$STUB_LOG"
+  [[ "$output" == *"notifier: sound self-test"* ]]
+  # The report belongs to the terminal that asked for it. A popup would close
+  # over it, and the verb is deliberately absent from the manifest, so nothing
+  # should reach jin at all.
+  assert_no_file "$STUB_LOG"
+}
+
+@test "V-045: the list action opens a popup whose inner command is one token" {
+  seed_stock $'sess-45\tpermission\t100\tTarget\t'
+  run_notifier "$SCRIPT" list </dev/null
+  [ "$status" -eq 0 ]
+  # `jin pane popup -- ...` re-joins trailing arguments with spaces, so the
+  # whole inner command has to arrive pre-quoted as a single argv entry.
+  grep -q "pane popup --here --title  notifier  -- env JIN_BIN=" "$STUB_LOG"
+  grep -qF -- "--list $STOCK" "$STUB_LOG"
 }
 
 # --- 準正常系 ------------------------------------------------------------
@@ -591,7 +604,7 @@ field() { awk -F'\t' -v n="$1" 'NR==1{print $n}' "$STOCK"; }
 
 @test "V-041: the self-test reports sound = off and fails" {
   write_config 'sound = off'
-  run_notifier "$SCRIPT" --sound-test </dev/null
+  run_notifier "$SCRIPT" sound-test </dev/null
   [ "$status" -eq 1 ]
   [[ "$output" == *"sound is off"* ]]
   assert_no_file "$SOUND_LOG"
@@ -600,7 +613,7 @@ field() { awk -F'\t' -v n="$1" 'NR==1{print $n}' "$STOCK"; }
 @test "V-042: the self-test names an unreadable sound_file and fails" {
   write_config 'sound = on' 'sound_file = ~/no-such-sound.oga'
   stub_players
-  run_notifier PATH="$PLAYER_DIR:$SAFE_PATH" "$SCRIPT" --sound-test </dev/null
+  run_notifier PATH="$PLAYER_DIR:$SAFE_PATH" "$SCRIPT" sound-test </dev/null
   [ "$status" -eq 1 ]
   [[ "$output" == *"no-such-sound.oga (NOT readable)"* ]]
   assert_no_file "$SOUND_LOG"
@@ -609,7 +622,7 @@ field() { awk -F'\t' -v n="$1" 'NR==1{print $n}' "$STOCK"; }
 @test "V-043: the self-test reports an absent audio player and fails" {
   : >"$BATS_TEST_TMPDIR/ding.oga"
   write_config 'sound = on' "sound_file = $BATS_TEST_TMPDIR/ding.oga"
-  run_notifier PATH="$STUB_DIR:$NO_PLAYER_BIN" "$SCRIPT" --sound-test </dev/null
+  run_notifier PATH="$STUB_DIR:$NO_PLAYER_BIN" "$SCRIPT" sound-test </dev/null
   [ "$status" -eq 1 ]
   [[ "$output" == *"player         (none found)"* ]]
 }
@@ -618,7 +631,7 @@ field() { awk -F'\t' -v n="$1" 'NR==1{print $n}' "$STOCK"; }
   # The mirror image of V-030: a real dispatch detaches the command and drops
   # its status on the floor, which is precisely why this verb has to keep it.
   write_config 'sound = on' 'sound_command = exit 3'
-  run_notifier "$SCRIPT" --sound-test </dev/null
+  run_notifier "$SCRIPT" sound-test </dev/null
   [ "$status" -eq 1 ]
   [[ "$output" == *"exited 3"* ]]
 }

@@ -5,7 +5,7 @@ schema_version: 2
 # so it must match on all three axes — pick a globally unique, hyphenated name.
 name: jind-ai-notifier
 
-version: 0.6.0
+version: 0.7.0
 description: Desktop notifications with sound and pending-work popup for jin sessions
 license: MIT
 homepage: https://github.com/takaaki-s/jind-ai-notifier
@@ -40,17 +40,12 @@ actions:
       width: 70
       height: 60
 
-  # User-invoked diagnostic. Every failure in the dispatch-time sound path is a
-  # silent fail-open no-op — the player is detached, so even its exit status is
-  # discarded — which leaves a typo'd sound_file and a muted mixer looking
-  # identical. This action reports what the config resolved to and plays it in
-  # the foreground. Shorter popup than the list: it renders a fixed ~10 lines.
-  - id: sound-test
-    entrypoint: ./notifier.sh sound-test
-    label: "Test the notification sound"
-    popup:
-      width: 70
-      height: 40
+  # Note what is NOT here: `notifier.sh sound-test`. The script carries a sound
+  # diagnostic, but a diagnostic is something you reach for once, on purpose,
+  # with a shell already open — it does not earn a permanent palette entry for
+  # everyone, and a popup would discard its report on close. Leaving it out of
+  # actions[] is the whole mechanism: no manifest entry, no dispatch, no
+  # palette. See the README for how to run it.
 
   # Event-only listener — matches every status_changed transition and filters
   # inside the script on JIN_NOTIFY_KIND (matchers cannot express that axis).
