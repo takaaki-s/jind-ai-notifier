@@ -77,11 +77,12 @@ jin plugin install --link .
 
 ## Usage
 
-The plugin declares two actions in its manifest:
+The plugin declares three actions in its manifest:
 
 | Action | Fires | What it does |
 |--------|-------|--------------|
 | `list` (default) | manual (`jin plugin run jind-ai-notifier` / palette / keybinding) | opens the pending-sessions popup |
+| `sound-test` | manual | reports what your sound config resolved to and plays it — see [Is the sound working?](#is-the-sound-working) |
 | `listen` | `status_changed` events (automatic; `listener: true`, hidden from the palette) | maintains the stock file and fires the desktop notification |
 
 You get the desktop notifications automatically once the plugin is
@@ -159,7 +160,50 @@ Nothing to play (no `sound_file`, no system sound found) or nothing to play it
 with (no audio player on `PATH`) is not an error either — the run logs one line
 and continues to the desktop notification.
 
-To find out why you hear nothing:
+#### Is the sound working?
+
+Every failure above is a deliberate, silent no-op: the player is detached, so
+even its exit status is discarded, and the one line that does get logged goes
+to the plugin log rather than to you. A typo'd `sound_file`, a muted mixer and
+a perfectly good setup are therefore indistinguishable — you hear nothing
+either way. So ask directly:
+
+```bash
+jin plugin run jind-ai-notifier sound-test
+```
+
+It opens a popup that reports what your config resolved to and then plays it
+**in the foreground**, so a player that exits non-zero says so:
+
+```
+notifier: sound self-test
+
+  config         ~/.config/jind-ai-notifier/config
+  sound          on
+  sound_file     ~/sounds/ding.oga (from config)
+  player         paplay ~/sounds/ding.oga
+
+playing in the foreground (a real dispatch detaches it)...
+
+The player exited 0.
+If you heard nothing, the config is fine and the fault is downstream —
+mixer, output device, or volume.
+```
+
+It takes exactly the path a real notification takes, so `sound_command` is run
+too — synchronously, with its output shown and `JIN_TMUX_PANE_ID` passed
+through, which is what the [terminal bell](#custom-command-sound_command)
+recipe needs. The verb exits non-zero when the sound path is provably broken,
+so it works from a script as well as by eye.
+
+Straight from a shell — no `jin`, no tmux, no popup — the same report comes
+from the script itself:
+
+```bash
+~/.local/share/jind-ai/plugins/jind-ai-notifier/notifier.sh --sound-test
+```
+
+And the plugin log still holds what past dispatches said:
 
 ```bash
 tail ~/.local/state/jind-ai/plugin-logs/jind-ai-notifier.log
@@ -299,14 +343,14 @@ This repository is the reference example for jind-ai's plugin mechanism.
 Everything lives in [`notifier.sh`](notifier.sh); a few conventions worth
 copying into your own plugin:
 
-- **Two actions, one script — dispatch on argv.** The user-facing
-  action and the event listener sit side-by-side in `actions[]`, each
+- **Many actions, one script — dispatch on argv.** The user-facing
+  actions and the event listener sit side-by-side in `actions[]`, each
   invoking the same script with a different verb. `main()` is a flat
   `case` over `$1`, which keeps the shared helpers (locking, stock I/O,
   sanitising) in one file without splitting into `notify.sh` /
   `list.sh`. See the Usage table for what each verb does.
 - **Popups don't inherit `JIN_*`.** tmux spawns the popup process fresh, so
-  `mode_action` passes everything it needs on the command line: an
+  `popup_self` passes everything it needs on the command line: an
   env-assignment prefix (`env JIN_BIN=... JIN_SOCKET=...`) plus `printf '%q '`
   to collapse the whole inner command into a **single token** — `jin pane popup
   -- ...` re-joins trailing arguments with spaces, which would corrupt paths.
@@ -329,6 +373,12 @@ copying into your own plugin:
   plugin dir: `jin plugin update` replaces the directory wholesale, and the
   plugin's allowlisted environment strips `XDG_STATE_HOME` anyway (see the
   comment above `STATE_DIR`).
+- **Ship a way to see the silence.** Everything in the sound path fails open
+  and detached, which is right for a dispatch and useless for a user: a typo'd
+  path and a muted mixer both present as nothing happening. So the plugin also
+  ships `sound-test`, which walks the same config precedence but reports each
+  resolution and runs the player in the foreground. If a subsystem of yours can
+  only fail quietly, give it a verb that fails loudly on request.
 - **Lock portably, or your Linux-only helper is a macOS data race.** `flock(1)`
   is util-linux, so it is simply absent from a stock macOS. Running unlocked
   there is not fail-open: `stock_upsert` is a read-modify-write, so two
