@@ -32,12 +32,11 @@ mechanism — one manifest, one shell script, no build step.
   `jin session focus`, and the `JIN_NOTIFY_KIND` / caller-tmux
   environment.
 - **bash 4+**
-- **flock** (util-linux) — serializes writes to the stock file. Where the
-  command is missing (stock macOS), the plugin still works but updates the
-  stock unlocked, with a warning on stderr — `brew install flock` restores
-  serialization. Linux is the primary target; macOS is best-effort.
 - **Linux**: `notify-send` plus an **action-capable** notification daemon
   (dunst / mako / GNOME Shell, ...) for click-to-focus.
+
+Writes to the stock file are serialized on every platform — nothing to install
+(see [State / files](#state--files)).
 
 Optional:
 
@@ -268,6 +267,32 @@ everything, just remove it — the plugin recreates it on the next event:
 rm ~/.local/state/jind-ai-notifier/stock.tsv
 ```
 
+### Locking
+
+Sessions finish independently, so two runs can update the stock at the same
+moment. `stock_upsert` is a read-modify-write, so unserialized that would
+silently drop one of the two notifications. Writers therefore take an exclusive
+lock next to the stock, through whichever of two tiers this machine supports:
+
+| Tier | Lock | Used when |
+|------|------|-----------|
+| `flock(1)` | `stock.lock` | the command exists — every Linux, and macOS with Homebrew's `flock` or `util-linux` (the keg-only path is probed, so it need not be on `PATH`) |
+| `mkdir(2)` | `stock.lock.d` | no `flock` — a stock macOS. `mkdir` is atomic on every POSIX filesystem, which is all an exclusive lock needs |
+
+Both give up after 5s and skip the mutation rather than eat into the plugin
+timeout. Nothing to install, and nothing is logged on the normal path — a
+notifier that chattered about locks into its own popup would be worse than one
+that stayed quiet.
+
+A run killed while holding the `mkdir` lock leaves the directory behind. The
+next run notices that no live process claims it and reclaims it, once, after
+waiting the full 5s first — a holder that is merely slow is never torn down.
+Should you ever want to clear it by hand:
+
+```bash
+rm -rf ~/.local/state/jind-ai-notifier/stock.lock.d
+```
+
 ## As a plugin example
 
 This repository is the reference example for jind-ai's plugin mechanism.
@@ -304,6 +329,14 @@ copying into your own plugin:
   plugin dir: `jin plugin update` replaces the directory wholesale, and the
   plugin's allowlisted environment strips `XDG_STATE_HOME` anyway (see the
   comment above `STATE_DIR`).
+- **Lock portably, or your Linux-only helper is a macOS data race.** `flock(1)`
+  is util-linux, so it is simply absent from a stock macOS. Running unlocked
+  there is not fail-open: `stock_upsert` is a read-modify-write, so two
+  sessions finishing at once drop one of the two notifications. `with_lock`
+  falls back to a `mkdir` lock instead — `mkdir(2)` is atomic on every POSIX
+  filesystem (see [Locking](#locking)). The rule generalises: before writing
+  "not found, continuing anyway" to stderr, work out whether *anyone* is
+  reading that stderr, and what it actually costs to continue.
 
 ## Development
 

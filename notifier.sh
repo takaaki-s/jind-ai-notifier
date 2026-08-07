@@ -54,30 +54,134 @@ ESC=$'\033'
 
 # ---------------------------------------------------------------------------
 # locking
+#
+# Two tiers, one contract: serialize every stock mutation, and give up fail-open
+# after LOCK_WAIT seconds rather than eat into the plugin timeout (one lost
+# notification beats blocking a session's status pipeline).
+#
+# flock(1) is preferred, but it ships with util-linux and so is absent from a
+# stock macOS. The fallback is a mkdir lock: mkdir(2) is atomic on every POSIX
+# filesystem, which is the whole of what an exclusive lock needs. Skipping the
+# lock entirely there would not be harmless — stock_upsert is a
+# read-modify-write, so two sessions finishing at once would silently drop one
+# of the two notifications.
 
 lock_path() { printf '%s/stock.lock' "$(dirname "$STOCK")"; }
 
-# with_lock <cmd...> — run <cmd...> under an exclusive flock on the stock.
-# Waits up to LOCK_WAIT seconds, then gives up fail-open: the mutation is
-# skipped (one lost notification beats eating into the plugin timeout).
-# Without a flock command at all (stock macOS), run unserialized instead of
-# not at all — a rare interleaved write beats a permanently empty list.
-with_lock() {
-  local lock
-  mkdir -p "$(dirname "$STOCK")"
-  if ! command -v flock >/dev/null 2>&1; then
-    echo "notifier: flock not found; updating the stock without locking" >&2
-    "$@"
-    return
+# Homebrew's util-linux is keg-only: its flock is never linked onto PATH, so a
+# user who installed it would otherwise be told this machine has none. Both
+# prefixes are probed — /opt/homebrew on Apple Silicon, /usr/local on Intel.
+FLOCK_CANDIDATES=(
+  /opt/homebrew/opt/util-linux/bin/flock
+  /usr/local/opt/util-linux/bin/flock
+)
+
+# resolve_flock — echo the flock(1) to use, or nothing when there is none.
+resolve_flock() {
+  local candidate
+  if command -v flock >/dev/null 2>&1; then
+    command -v flock
+    return 0
   fi
+  for candidate in "${FLOCK_CANDIDATES[@]}"; do
+    if [ -x "$candidate" ]; then printf '%s' "$candidate"; return 0; fi
+  done
+}
+
+# with_lock <cmd...> — run <cmd...> under an exclusive lock on the stock.
+with_lock() {
+  local flock_bin
+  mkdir -p "$(dirname "$STOCK")"
+  flock_bin=$(resolve_flock)
+  if [ -n "$flock_bin" ]; then
+    with_flock "$flock_bin" "$@"
+  else
+    with_mkdir_lock "$@"
+  fi
+}
+
+with_flock() {
+  local flock_bin="$1" lock
+  shift
   lock=$(lock_path)
   {
-    if ! flock -w "$LOCK_WAIT" 9; then
+    if ! "$flock_bin" -w "$LOCK_WAIT" 9; then
       echo "notifier: could not lock $lock within ${LOCK_WAIT}s; skipping (fail-open)" >&2
       return 0
     fi
     "$@"
   } 9>>"$lock"
+}
+
+# The directory currently held, so the signal traps can release it without
+# arguments. Locks are never nested, so one slot is enough.
+LOCK_HELD_DIR=""
+
+lock_release() {
+  [ -n "$LOCK_HELD_DIR" ] || return 0
+  rm -rf "$LOCK_HELD_DIR" 2>/dev/null || true
+  LOCK_HELD_DIR=""
+}
+
+# lock_owner_gone <dir> — true when the directory is a corpse rather than a live
+# critical section.
+#
+# The holder records its PID inside, so a dead owner would seem provable from
+# the PID alone. It is not: an owner's PID dies the instant it exits, and by the
+# time we look its successor may already hold the directory — tearing it down
+# then would put two writers inside the lock at once. So the claim must also be
+# unchanged across the check. Two empty reads mean an owner killed in the gap
+# between its mkdir and the write; nobody will ever remove that one.
+lock_owner_gone() {
+  local dir="$1" first second
+  first=$(cat "$dir/pid" 2>/dev/null) || first=""
+  if [ -n "$first" ] && kill -0 "$first" 2>/dev/null; then return 1; fi
+  sleep 0.05
+  second=$(cat "$dir/pid" 2>/dev/null) || second=""
+  [ "$first" = "$second" ]
+}
+
+with_mkdir_lock() {
+  local dir waited=0 reclaimed=0 max rc
+  dir="$(lock_path).d"
+  max=$((LOCK_WAIT * 20)) # 20 polls per second — mkdir has no blocking mode
+
+  while ! mkdir "$dir" 2>/dev/null; do
+    if [ "$waited" -lt "$max" ]; then
+      sleep 0.05
+      waited=$((waited + 1))
+      continue
+    fi
+    # Budget spent. Ordinary contention never gets here — a dozen writers hand
+    # the lock around in well under a second — so this is either a holder that
+    # is genuinely stuck or a directory whose owner never lived to remove it.
+    # Reclaim that second case once, then queue up again like everyone else.
+    if [ "$reclaimed" -eq 0 ] && lock_owner_gone "$dir"; then
+      reclaimed=1
+      waited=0
+      rm -rf "$dir" 2>/dev/null || true
+      continue
+    fi
+    echo "notifier: could not lock $dir within ${LOCK_WAIT}s; skipping (fail-open)" >&2
+    return 0
+  done
+
+  LOCK_HELD_DIR="$dir"
+  printf '%s\n' "$$" >"$dir/pid" 2>/dev/null || true
+  # The dispatcher SIGTERMs a run at the manifest timeout; releasing on the way
+  # out spares the next run the full LOCK_WAIT it would otherwise wait before
+  # reclaiming. A SIGKILL cannot be caught — that is what lock_owner_gone is
+  # for. Re-raise after cleaning up so the signal still kills us.
+  trap 'lock_release; trap - TERM; kill -TERM $$' TERM
+  trap 'lock_release; trap - INT; kill -INT $$' INT
+  trap lock_release EXIT
+
+  "$@"
+  rc=$?
+
+  trap - TERM INT EXIT
+  lock_release
+  return "$rc"
 }
 
 # ---------------------------------------------------------------------------

@@ -24,6 +24,25 @@
 
 bats_require_minimum_version 1.5.0
 
+# The mkdir lock tier only engages where flock(1) is genuinely absent, and
+# `command -v` cannot be fooled by a stub — so the flock-less tests run against
+# a PATH that mirrors the system bins with that one command left out. Built
+# once per file: it is a symlink per entry of /usr/bin.
+setup_file() {
+  NO_FLOCK_BIN="$BATS_FILE_TMPDIR/no-flock-bin"
+  mkdir -p "$NO_FLOCK_BIN"
+  local d f
+  for d in /usr/bin /bin; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*; do
+      if [ -x "$f" ] && [ "${f##*/}" != flock ]; then
+        ln -sf "$f" "$NO_FLOCK_BIN/${f##*/}" 2>/dev/null || true
+      fi
+    done
+  done
+  export NO_FLOCK_BIN
+}
+
 setup() {
   SCRIPT="$BATS_TEST_DIRNAME/../notifier.sh"
   STUB_DIR="$BATS_TEST_DIRNAME/stubs"
@@ -32,6 +51,9 @@ setup() {
   STOCK="$STATE_HOME/jind-ai-notifier/stock.tsv"
   STUB_LOG="$BATS_TEST_TMPDIR/stub.log"
   SAFE_PATH="$STUB_DIR:/usr/bin:/bin"
+  # Same PATH minus flock(1) — see setup_file. Drives the mkdir lock tier.
+  NO_FLOCK_PATH="$STUB_DIR:$NO_FLOCK_BIN"
+  LOCK_DIR="$STATE_HOME/jind-ai-notifier/stock.lock.d"
   # $HOME is $BATS_TEST_TMPDIR for the script under test, so this is the config
   # it reads. See the header note on why the suite starts muted.
   CONFIG="$BATS_TEST_TMPDIR/.config/jind-ai-notifier/config"
@@ -216,6 +238,50 @@ field() { awk -F'\t' -v n="$1" 'NR==1{print $n}' "$STOCK"; }
   [ "$(wc -l <"$STOCK")" -eq 1 ]
 }
 
+@test "V-031: with no flock the stock still updates and the UI stays quiet" {
+  run_notifier PATH="$NO_FLOCK_PATH" \
+    JIN_SESSION_ID=sess-31 JIN_NOTIFY_KIND=permission \
+    "$SCRIPT" listen
+  [ "$status" -eq 0 ]
+  grep -q $'^sess-31\t' "$STOCK"
+  # The popup renders stderr as UI text, so the fallback must say nothing at
+  # all about locking — that chatter was the whole bug on stock macOS.
+  [[ "$stderr" != *lock* ]]
+  [ ! -d "$LOCK_DIR" ]
+
+  run_notifier PATH="$NO_FLOCK_PATH" "$SCRIPT" --list "$STOCK" <<<"q"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" != *lock* ]]
+}
+
+@test "V-032: with no flock concurrent writers do not lose a row" {
+  mkdir -p "$(dirname "$STOCK")"
+  gate="$BATS_TEST_TMPDIR/gate"
+  local i
+  for i in $(seq 1 12); do
+    env -i PATH="$NO_FLOCK_PATH" HOME="$BATS_TEST_TMPDIR" \
+      LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+      "$BASH" -c '
+        source "$1"
+        STOCK="$2"
+        # Spin on a gate so the writers enter together. Process startup alone
+        # staggers them enough to hide an unserialized read-modify-write —
+        # which would make this test pass against the very bug it exists for.
+        while [ ! -f "$4" ]; do :; done
+        with_lock stock_upsert "$3"
+      ' _ "$SCRIPT" "$STOCK" "$(printf 'id-%02d\tpermission\t100\tN\t' "$i")" "$gate" &
+  done
+  sleep 0.3
+  : >"$gate"
+  wait
+
+  # stock_upsert reads the file, filters it, and moves a rebuilt copy over it.
+  # Unserialized, the last mv wins and every row written in between is gone.
+  [ "$(wc -l <"$STOCK")" -eq 12 ]
+  [ "$(sort -u "$STOCK" | wc -l)" -eq 12 ]
+  [ ! -d "$LOCK_DIR" ]
+}
+
 # --- 準正常系 ------------------------------------------------------------
 
 @test "V-028: sound_command replaces the built-in player and receives the file" {
@@ -378,6 +444,88 @@ field() { awk -F'\t' -v n="$1" 'NR==1{print $n}' "$STOCK"; }
   [[ "$stderr" == *"could not lock"* ]]
 }
 
+@test "V-033: with no flock a live mkdir lock fails open after ~5s" {
+  seed_stock $'existing\tpermission\t100\tExisting\t'
+  before=$(cat "$STOCK")
+  mkdir -p "$LOCK_DIR"
+  # An owner that stays alive for the whole window: the bats process itself.
+  printf '%s\n' "$$" >"$LOCK_DIR/pid"
+
+  start=$SECONDS
+  run_notifier PATH="$NO_FLOCK_PATH" JIN_SESSION_ID=late \
+    JIN_NOTIFY_KIND=task-complete STUB_OUTPUT="x" "$SCRIPT" listen
+  elapsed=$((SECONDS - start))
+
+  [ "$status" -eq 0 ]
+  [ "$elapsed" -ge 4 ]
+  [ "$(cat "$STOCK")" = "$before" ]
+  [[ "$stderr" == *"could not lock"* ]]
+  [ -d "$LOCK_DIR" ] # a live holder's lock is never broken
+}
+
+@test "V-034: with no flock a lock whose owner died is reclaimed" {
+  mkdir -p "$LOCK_DIR"
+  # A PID that is provably gone — spawned and reaped before we record it.
+  ( : ) &
+  dead=$!
+  wait "$dead" 2>/dev/null || true
+  printf '%s\n' "$dead" >"$LOCK_DIR/pid"
+
+  start=$SECONDS
+  run_notifier PATH="$NO_FLOCK_PATH" \
+    JIN_SESSION_ID=sess-34 JIN_NOTIFY_KIND=permission "$SCRIPT" listen
+  elapsed=$((SECONDS - start))
+
+  [ "$status" -eq 0 ]
+  # A live holder is given the full budget before anyone doubts it, so the
+  # reclaim deliberately costs LOCK_WAIT. Only the first run after the death
+  # pays it — the directory is gone afterwards.
+  [ "$elapsed" -ge 4 ]
+  grep -q $'^sess-34\t' "$STOCK"
+  [ ! -d "$LOCK_DIR" ]
+}
+
+@test "V-035: with no flock an owner-less lock is reclaimed too" {
+  # A directory with no pid file: the creator was killed in the microseconds
+  # between the mkdir and recording itself. Nobody will ever remove it, so
+  # every later run would fail open forever if we did not reclaim it.
+  mkdir -p "$LOCK_DIR"
+
+  start=$SECONDS
+  run_notifier PATH="$NO_FLOCK_PATH" \
+    JIN_SESSION_ID=sess-35 JIN_NOTIFY_KIND=permission "$SCRIPT" listen
+  elapsed=$((SECONDS - start))
+
+  [ "$status" -eq 0 ]
+  [ "$elapsed" -ge 4 ]
+  grep -q $'^sess-35\t' "$STOCK"
+  [ ! -d "$LOCK_DIR" ]
+}
+
+@test "V-037: a lock that changes hands mid-check is never torn down" {
+  # The TOCTOU that a naive "is the recorded PID alive?" walks into: the owner
+  # we sampled exits, its successor takes the directory, and we would break a
+  # live lock. lock_owner_gone must notice the claim changed.
+  mkdir -p "$LOCK_DIR"
+  ( : ) &
+  dead=$!
+  wait "$dead" 2>/dev/null || true
+  printf '%s\n' "$dead" >"$LOCK_DIR/pid"
+
+  run env -i PATH="$NO_FLOCK_PATH" HOME="$BATS_TEST_TMPDIR" \
+    LOCK_DIR="$LOCK_DIR" LIVE="$$" \
+    "$BASH" -c '
+      source "$1"
+      # Hand the lock to a live owner while lock_owner_gone is between its two
+      # reads (it sleeps 0.05s there).
+      ( sleep 0.02; printf "%s\n" "$LIVE" >"$LOCK_DIR/pid" ) &
+      lock_owner_gone "$LOCK_DIR" && echo "TORE-DOWN" || echo "kept"
+      wait
+    ' _ "$SCRIPT"
+  [ "$status" -eq 0 ]
+  [ "$output" = "kept" ]
+}
+
 @test "V-030: a sound_command that fails never reaches the caller" {
   write_config 'sound = on' \
     'sound_command = no-such-command-here && printf "ran\n" >>"$CMD_LOG"'
@@ -454,6 +602,23 @@ field() { awk -F'\t' -v n="$1" 'NR==1{print $n}' "$STOCK"; }
   [ "$status" -eq 0 ]
   [[ "$output" == *"wav: aplay -q $BATS_TEST_TMPDIR/x.wav"* ]]
   [[ "$output" == *"oga: none"* ]]
+}
+
+@test "V-036: a keg-only flock is found even though PATH cannot see it" {
+  # Homebrew's util-linux is keg-only, so its flock lives off PATH entirely.
+  keg="$BATS_TEST_TMPDIR/keg/flock"
+  mkdir -p "$(dirname "$keg")"
+  printf '#!/bin/sh\nexit 0\n' >"$keg"
+  chmod +x "$keg"
+
+  run env -i PATH="$NO_FLOCK_BIN" HOME="$BATS_TEST_TMPDIR" \
+    "$BASH" -c '
+      source "$1"
+      FLOCK_CANDIDATES=("$2")
+      resolve_flock || echo "none"
+    ' _ "$SCRIPT" "$keg"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$keg" ]
 }
 
 @test "V-018: stock_delete_exact is a no-op once the line was overwritten" {
